@@ -7,8 +7,8 @@ spot. If stop and target are both touched inside one bar, the STOP is taken
 (we cannot know the order, so assume the worse one). Gaps through a level
 fill at the bar's open. Forced exit at max hold or the session cut-off.
 
-shortcut: IV is held at its entry value for the whole trade (no vega P&L,
-no IV crush); upgrade when historical option prices / IV are available.
+IV: pass `iv_path` (one IV per bar, e.g. India VIX) to reprice along the
+real IV path, so IV crush/spikes hit P&L. Without it IV is held at entry.
 """
 
 from dataclasses import dataclass
@@ -73,6 +73,7 @@ def simulate(
     qty: int,
     max_hold_minutes: float = 30.0,
     cost: CostModel = CostModel(),
+    iv_path=None,
 ) -> TradeResult | None:
     """Enter at opens[i]; exit no later than bar last_idx (session cut-off).
 
@@ -82,7 +83,10 @@ def simulate(
     if i > last_idx or i >= len(opens) or iv <= 0 or risk_frac <= 0:
         return None
 
-    mid0 = bs(float(opens[i]), strike, iv, dte_minutes, is_call).price
+    def vol(j):  # IV known at bar j (decision uses the previous bar's close)
+        return float(iv_path[max(0, j - 1)]) if iv_path is not None else iv
+
+    mid0 = bs(float(opens[i]), strike, vol(i), dte_minutes, is_call).price
     if mid0 < 1.0:
         return None
     stop = mid0 * (1 - risk_frac)
@@ -94,17 +98,18 @@ def simulate(
         m_end = max(1.0, m_start - bar_minutes)
         worst = float(lows[j] if is_call else highs[j])
         best = float(highs[j] if is_call else lows[j])
-        p_open = bs(float(opens[j]), strike, iv, m_start, is_call).price
-        if bs(worst, strike, iv, m_end, is_call).price <= stop:
+        v_open, v_end = vol(j), vol(j + 1)
+        p_open = bs(float(opens[j]), strike, v_open, m_start, is_call).price
+        if bs(worst, strike, v_end, m_end, is_call).price <= stop:
             exit_mid, reason = min(stop, p_open), "STOP"
             break
-        if bs(best, strike, iv, m_end, is_call).price >= target:
+        if bs(best, strike, v_end, m_end, is_call).price >= target:
             exit_mid, reason = max(target, p_open), "TARGET"
             break
+        exit_mid = bs(float(closes[j]), strike, v_end, m_end, is_call).price
         if (j - i + 1) * bar_minutes >= max_hold_minutes:
-            exit_mid, reason = bs(float(closes[j]), strike, iv, m_end, is_call).price, "TIME"
+            reason = "TIME"
             break
-        exit_mid = bs(float(closes[j]), strike, iv, m_end, is_call).price
 
     entry = mid0 + cost.slippage_pts
     exit_fill = max(0.0, exit_mid - cost.slippage_pts)

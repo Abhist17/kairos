@@ -18,9 +18,12 @@ import os
 import sqlite3
 import numpy as np
 from pathlib import Path
-from engine.core.enums import EntryWindow
 
+import itertools
+from dataclasses import replace
 from datetime import time as dtime
+
+from engine.core.config import EngineConfig
 
 from engine.pipeline.signal_generator import SignalGenerator
 from engine.options.greeks import minutes_to_expiry
@@ -126,37 +129,45 @@ class RealBacktest:
         symbol: str = "NIFTY",
         interval: str = "2m",
         days: int = 30,
+        config: EngineConfig | None = None,
     ) -> dict:
-        # Download data
+        if not self.prepare(symbol, interval, days):
+            return {}
+        signals, trades = self.replay(config, record=True)
+        self.conn.commit()
+        pnl = self._pnl_report(trades, self.min_c)
+        report = self._print_report(
+            signals, len(self.states), symbol, interval, self.timestamps
+        )
+        return {**report, **pnl}
+
+    def prepare(self, symbol: str, interval: str, days: int) -> bool:
+        """Download data and compute the market state of every bar ONCE.
+        Decisions are replayed on these states (cheap), so many configs can be tested."""
         print(f"\n{B}{CYN}{'=' * 80}{R}")
         print(f"{B}{CYN}  KAIROS — Real Data Backtest{R}")
         print(f"{B}{CYN}{'=' * 80}{R}")
 
-        closes, highs, lows, opens, volumes, timestamps = self._download(
+        closes, highs, lows, opens, volumes, timestamps, iv = self._download(
             symbol, interval, days
         )
-
         if closes is None or len(closes) < 130:
-            print(
-                f"{RED}Not enough data. Got {len(closes) if closes is not None else 0} candles.{R}"
-            )
-            return {}
+            n = len(closes) if closes is not None else 0
+            print(f"{RED}Not enough data. Got {n} candles.{R}")
+            return False
 
         print(f"  Candles: {len(closes)}")
         print(f"  Range:   {timestamps[0]} → {timestamps[-1]}")
         print(f"  Price:   {closes[0]:,.2f} → {closes[-1]:,.2f}")
+        print(f"  IV:      {'India VIX (real implied vol)' if iv is not None else 'realised-vol proxy'}")
 
-        # Run pipeline
-        self.bar_minutes = bar_minutes = interval_minutes(interval)
+        self.symbol = symbol
+        self.bar_minutes = interval_minutes(interval)
         self.asset = asset = get_asset(symbol)
-        sig_gen = SignalGenerator(strike_step=asset.strike_step, bar_minutes=bar_minutes)
-        min_c = sig_gen.min_candles
-        total = len(closes)
-        signals = []
-        trades = []  # simulated fills, one position at a time
-        total_states = 0
         self.ohlc = (opens, highs, lows, closes)
         self.timestamps = timestamps
+        self.iv_path = iv
+        total = len(closes)
 
         # Last bar a trade entered at k may be held to: same day, <= 15:20
         day_last = {}
@@ -164,41 +175,24 @@ class RealBacktest:
             if t.time() <= dtime(15, 20):
                 day_last[t.date()] = k
         self.last_idx = [day_last.get(t.date(), -1) for t in timestamps]
+
+        pipeline = SignalGenerator(asset.strike_step, self.bar_minutes).pipeline
+        self.min_c = pipeline.min_candles
+        self.states, self.dte = {}, {}
         self.iv_at = np.full(total, 0.15)
-        busy_until = -1
-        pending_pnl: list[tuple[int, float]] = []
 
-        print(f"\n  Running pipeline on {total - min_c} candles...\n")
-
-        progress_step = max(1, (total - min_c) // 40)
-
-        for i in range(min_c, total):
-            # Realised P&L only reaches the loss limit once the trade has exited
-            for exit_idx, pnl in [p for p in pending_pnl if p[0] < i]:
-                sig_gen.record_pnl(pnl)
-                pending_pnl.remove((exit_idx, pnl))
-
-            c = closes[:i]
-            h = highs[:i]
-            lo = lows[:i]
-            o = opens[:i]
-            v = volumes[:i]
-
-            state, signal = sig_gen.process(
-                c,
-                h,
-                lo,
-                o,
-                v,
-                symbol=symbol,
-                timestamp=timestamps[i - 1],
+        print(f"\n  Computing market state for {total - self.min_c} candles...\n")
+        progress_step = max(1, (total - self.min_c) // 40)
+        for i in range(self.min_c, total):
+            ts = timestamps[i - 1]
+            dte = minutes_to_expiry(ts, asset.expiry_weekday, asset.monthly_expiry)
+            state = pipeline.process(
+                closes[:i], highs[:i], lows[:i], opens[:i], volumes[:i],
+                iv[:i] if iv is not None else None,
+                symbol, ts, dte,
             )
+            self.states[i], self.dte[i] = state, dte
             self.iv_at[i] = state.iv.current_iv or 0.15
-
-            # Count gates ready
-            gates_ready = sum(1 for g in state.state_machine.gates if g.ready)
-
-            # Store state
             self.conn.execute(
                 """INSERT INTO all_states
                    (candle_idx, timestamp, price, regime, bias, trade_state,
@@ -207,169 +201,196 @@ class RealBacktest:
                     iv_state, gates_ready)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    i,
-                    str(timestamps[i - 1]),
-                    float(c[-1]),
-                    state.regime.value,
-                    state.bias.value,
-                    state.trade_state.value,
-                    state.entry_window.value,
+                    i, str(ts), float(closes[i - 1]),
+                    state.regime.value, state.bias.value,
+                    state.trade_state.value, state.entry_window.value,
                     state.regime_metrics.regime_confidence,
                     state.compression.compression_score,
                     state.structure.structure_score,
-                    state.flow.pressure_score,
-                    state.thesis.separation,
+                    state.flow.pressure_score, state.thesis.separation,
                     state.iv.state.value,
-                    gates_ready,
+                    sum(1 for g in state.state_machine.gates if g.ready),
                 ),
             )
-            total_states += 1
-
-            # Process signal
-            if signal:
-                fwd = self._calc_forward(closes, i, signal.option_type)
-                max_fav, max_adv = self._calc_extremes(
-                    closes, i, signal.option_type, lookforward=30
-                )
-
-                # Did direction play out?
-                fwd_5 = fwd.get(5, 0)
-                if signal.option_type == "CE":
-                    direction_ok = 1 if fwd_5 > 0 else 0
-                else:
-                    direction_ok = 1 if fwd_5 < 0 else 0
-
-                # Simulated fill: next bar open, BS repricing, costs
-                tr = None
-                if i <= busy_until:
-                    result = "SKIPPED_POSITION_OPEN"
-                else:
-                    risk_frac = 1 - signal.stoploss_premium / signal.estimated_premium
-                    reward_frac = signal.target_premium / signal.estimated_premium - 1
-                    atm = round(signal.spot / asset.strike_step) * asset.strike_step
-                    plan = dict(
-                        is_call=signal.option_type == "CE",
-                        offset=signal.strike - atm,
-                        risk_frac=risk_frac,
-                        reward_frac=reward_frac,
-                    )
-                    tr = self._sim(i, plan, signal.iv)
-                    result = {
-                        None: "SKIPPED_NO_FILL",
-                        "TARGET": "WIN_TARGET",
-                        "STOP": "LOSS_STOP",
-                        "TIME": "TIME_EXIT",
-                        "EOD": "EOD_EXIT",
-                    }[tr.exit_reason if tr else None]
-                if tr:
-                    busy_until = tr.exit_idx
-                    pending_pnl.append((tr.exit_idx, tr.pnl_rs))
-                    trades.append({**plan, "i": i, "iv": signal.iv, "res": tr})
-                hit_tgt = int(bool(tr) and tr.exit_reason == "TARGET")
-                hit_sl = int(bool(tr) and tr.exit_reason == "STOP")
-
-                self.conn.execute(
-                    """INSERT INTO signals
-                       (timestamp, candle_idx, spot, strike, option_type, bias,
-                        premium, stoploss, target, confidence, feasibility,
-                        gamma_theta, survival_minutes, regime, thesis_separation,
-                        fwd_1, fwd_2, fwd_3, fwd_5, fwd_10, fwd_15, fwd_30,
-                        max_favorable, max_adverse, entry_premium, exit_premium,
-                        exit_reason, pnl_rs, costs_rs, r_multiple, direction_correct,
-                        hit_target, hit_stoploss, result)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        str(timestamps[i - 1]),
-                        i,
-                        float(c[-1]),
-                        signal.strike,
-                        signal.option_type,
-                        signal.all_candidates[0].moneyness
-                        if signal.all_candidates
-                        else "",
-                        signal.estimated_premium,
-                        signal.stoploss_premium,
-                        signal.target_premium,
-                        signal.confidence,
-                        signal.all_candidates[0].move_feasibility
-                        if signal.all_candidates
-                        else 0,
-                        signal.all_candidates[0].gamma_theta_ratio
-                        if signal.all_candidates
-                        else 0,
-                        signal.survival_minutes,
-                        state.regime.value,
-                        state.thesis.separation,
-                        fwd.get(1, 0),
-                        fwd.get(2, 0),
-                        fwd.get(3, 0),
-                        fwd.get(5, 0),
-                        fwd.get(10, 0),
-                        fwd.get(15, 0),
-                        fwd.get(30, 0),
-                        max_fav,
-                        max_adv,
-                        tr.entry_premium if tr else None,
-                        tr.exit_premium if tr else None,
-                        tr.exit_reason if tr else None,
-                        tr.pnl_rs if tr else None,
-                        tr.costs_rs if tr else None,
-                        tr.r_multiple if tr else None,
-                        direction_ok,
-                        hit_tgt,
-                        hit_sl,
-                        result,
-                    ),
-                )
-
-                # Log rejection if entry window open but signal filtered
-                if state.entry_window == EntryWindow.OPEN and not signal:
-                    rejection = sig_gen.last_rejection
-                    if rejection and (i - min_c) % 50 == 0:
-                        print(f"  {GRY}  filtered: {rejection}{R}")
-
-                signals.append(
-                    {
-                        "idx": i,
-                        "ts": timestamps[i - 1],
-                        "spot": float(c[-1]),
-                        "strike": signal.strike,
-                        "type": signal.option_type,
-                        "conf": signal.confidence,
-                        "fwd_5": fwd.get(5, 0),
-                        "result": result,
-                        "premium": signal.estimated_premium,
-                    }
-                )
-
-                marker = GRN if direction_ok else RED
-                print(
-                    f"  {marker}▶ Signal #{len(signals):>3d}{R}  "
-                    f"{timestamps[i - 1].strftime('%Y-%m-%d %H:%M')}  "
-                    f"{signal.option_type} {signal.strike:.0f}  "
-                    f"spot={float(c[-1]):,.2f}  "
-                    f"conf={signal.confidence:.0%}  "
-                    f"fwd5={fwd.get(5, 0):+.1f}  "
-                    f"{marker}{result}{R}"
-                )
-
-            # Progress bar
-            if (i - min_c) % progress_step == 0:
-                pct = (i - min_c) / (total - min_c) * 100
+            if (i - self.min_c) % progress_step == 0:
+                pct = (i - self.min_c) / (total - self.min_c) * 100
                 done = int(pct / 2.5)
                 print(
                     f"\r  [{GRN}{'█' * done}{GRY}{'░' * (40 - done)}{R}] {pct:.0f}%  "
-                    f"candle {i}/{total}  signals={len(signals)}",
+                    f"candle {i}/{total}",
                     end="",
                     flush=True,
                 )
-
         self.conn.commit()
         print(f"\r  [{'█' * 40}] 100%  Done.{' ' * 30}")
+        return True
 
-        pnl = self._pnl_report(trades, min_c)
-        report = self._print_report(signals, total_states, symbol, interval, timestamps)
-        return {**report, **pnl}
+    def replay(self, config: EngineConfig | None = None, record: bool = False):
+        """Run signal decisions + simulated fills over the prepared states."""
+        o, h, lo, c = self.ohlc
+        sg = SignalGenerator(self.asset.strike_step, self.bar_minutes, config=config)
+        self.max_hold = sg.config.risk.max_hold_minutes
+        step = self.asset.strike_step
+        signals, trades = [], []
+        busy_until = -1
+        pending_pnl: list[tuple[int, float]] = []
+
+        for i in range(self.min_c, len(self.timestamps)):
+            # Realised P&L only reaches the loss limit once the trade has exited
+            for item in [p for p in pending_pnl if p[0] < i]:
+                sg.record_pnl(item[1])
+                pending_pnl.remove(item)
+
+            state = self.states[i]
+            signal = sg.decide(
+                state, c[:i], h[:i], lo[:i], self.timestamps[i - 1], self.dte[i], self.symbol
+            )
+            if not signal:
+                continue
+
+            tr = None
+            if i <= busy_until:
+                result = "SKIPPED_POSITION_OPEN"
+            else:
+                atm = round(signal.spot / step) * step
+                plan = dict(
+                    is_call=signal.option_type == "CE",
+                    offset=signal.strike - atm,
+                    risk_frac=1 - signal.stoploss_premium / signal.estimated_premium,
+                    reward_frac=signal.target_premium / signal.estimated_premium - 1,
+                )
+                tr = self._sim(i, plan, signal.iv)
+                result = {
+                    None: "SKIPPED_NO_FILL",
+                    "TARGET": "WIN_TARGET",
+                    "STOP": "LOSS_STOP",
+                    "TIME": "TIME_EXIT",
+                    "EOD": "EOD_EXIT",
+                }[tr.exit_reason if tr else None]
+            if tr:
+                busy_until = tr.exit_idx
+                pending_pnl.append((tr.exit_idx, tr.pnl_rs))
+                trades.append(
+                    {**plan, "i": i, "iv": signal.iv, "res": tr,
+                     "day": self.timestamps[i].date()}
+                )
+            signals.append({"idx": i, "result": result})
+            if record:
+                self._record_signal(i, state, signal, tr, result, len(signals))
+        return signals, trades
+
+    def _record_signal(self, i, state, signal, tr, result, n):
+        closes = self.ohlc[3]
+        fwd = self._calc_forward(closes, i, signal.option_type)
+        max_fav, max_adv = self._calc_extremes(closes, i, signal.option_type, lookforward=30)
+        fwd_5 = fwd.get(5, 0)
+        direction_ok = int(fwd_5 > 0) if signal.option_type == "CE" else int(fwd_5 < 0)
+        best = signal.all_candidates[0] if signal.all_candidates else None
+        ts = self.timestamps[i - 1]
+        self.conn.execute(
+            """INSERT INTO signals
+               (timestamp, candle_idx, spot, strike, option_type, bias,
+                premium, stoploss, target, confidence, feasibility,
+                gamma_theta, survival_minutes, regime, thesis_separation,
+                fwd_1, fwd_2, fwd_3, fwd_5, fwd_10, fwd_15, fwd_30,
+                max_favorable, max_adverse, entry_premium, exit_premium,
+                exit_reason, pnl_rs, costs_rs, r_multiple, direction_correct,
+                hit_target, hit_stoploss, result)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                str(ts), i, float(closes[i - 1]), signal.strike, signal.option_type,
+                best.moneyness if best else "",
+                signal.estimated_premium, signal.stoploss_premium, signal.target_premium,
+                signal.confidence,
+                best.move_feasibility if best else 0,
+                best.gamma_theta_ratio if best else 0,
+                signal.survival_minutes, state.regime.value, state.thesis.separation,
+                *(fwd.get(k, 0) for k in (1, 2, 3, 5, 10, 15, 30)),
+                max_fav, max_adv,
+                tr.entry_premium if tr else None,
+                tr.exit_premium if tr else None,
+                tr.exit_reason if tr else None,
+                tr.pnl_rs if tr else None,
+                tr.costs_rs if tr else None,
+                tr.r_multiple if tr else None,
+                direction_ok,
+                int(bool(tr) and tr.exit_reason == "TARGET"),
+                int(bool(tr) and tr.exit_reason == "STOP"),
+                result,
+            ),
+        )
+        marker = GRN if direction_ok else RED
+        print(
+            f"  {marker}▶ Signal #{n:>3d}{R}  {ts.strftime('%Y-%m-%d %H:%M')}  "
+            f"{signal.option_type} {signal.strike:.0f}  spot={float(closes[i - 1]):,.2f}  "
+            f"conf={signal.confidence:.0%}  fwd5={fwd_5:+.1f}  {marker}{result}{R}"
+        )
+
+    def walk_forward(self, grid: dict, train_days: int = 10, test_days: int = 5) -> dict:
+        """Pick the best config on `train_days`, score it on the NEXT `test_days`
+        it has never seen, roll forward. Only the out-of-sample numbers count.
+        Days are independent here (counters reset daily, no overnight holds),
+        so each config is replayed once and its trades sliced by day."""
+        keys = list(grid)
+        combos = list(itertools.product(*grid.values()))
+        print(f"\n{B}{CYN}  WALK-FORWARD — {len(combos)} configs, train {train_days}d / test {test_days}d{R}")
+
+        def make_cfg(combo):
+            base = EngineConfig()
+            sections = {"trade_filter": {}, "risk": {}}
+            for key, val in zip(keys, combo):
+                sec, field_name = key.split(".")
+                sections[sec][field_name] = val
+            return replace(
+                base,
+                trade_filter=replace(base.trade_filter, **sections["trade_filter"]),
+                risk=replace(base.risk, **sections["risk"]),
+            )
+
+        by_combo = {cb: self.replay(make_cfg(cb))[1] for cb in combos}
+        default_trades = self.replay(EngineConfig())[1]
+
+        def rs(trades, days):
+            return [t["res"].r_multiple for t in trades if t["day"] in days]
+
+        def train_score(trades, days):
+            r = rs(trades, days)
+            return np.mean(r) if len(r) >= 5 else -np.inf
+
+        all_days = sorted({t.date() for t in self.timestamps[self.min_c:]})
+        oos, oos_default, picks = [], [], []
+        print(f"    {'test window':<25s} {'chosen config':<48s} {'train R':>8s} {'test R':>8s} {'n':>3s}")
+        for start in range(train_days, len(all_days), test_days):
+            train = set(all_days[start - train_days : start])
+            test = set(all_days[start : start + test_days])
+            best = max(combos, key=lambda cb: train_score(by_combo[cb], train))
+            test_r = rs(by_combo[best], test)
+            oos += test_r
+            oos_default += rs(default_trades, test)
+            picks.append(best)
+            label = ", ".join(f"{k.split('.')[1]}={v}" for k, v in zip(keys, best))
+            window = f"{min(test)} → {max(test)}"
+            tr_s = train_score(by_combo[best], train)
+            print(
+                f"    {window:<25s} {label:<48s} {tr_s:>+8.3f} "
+                f"{(np.mean(test_r) if test_r else 0):>+8.3f} {len(test_r):>3d}"
+            )
+
+        def summary(r):
+            r = np.array(r)
+            if len(r) < 2:
+                return 0.0, 0.0, len(r)
+            return float(r.mean()), float(r.mean() / (r.std(ddof=1) / np.sqrt(len(r)))), len(r)
+
+        m, t, n = summary(oos)
+        md, td, nd = summary(oos_default)
+        most = max(set(picks), key=picks.count) if picks else None
+        print(f"\n  {B}Out-of-sample:{R}  walk-forward {m:+.3f}R (t {t:+.2f}, n={n})"
+              f"   vs default config {md:+.3f}R (t {td:+.2f}, n={nd})")
+        if most:
+            print(f"  Most chosen: {dict(zip(keys, most))}  ({picks.count(most)}/{len(picks)} folds)")
+        return {"oos_avg_r": m, "oos_t": t, "oos_n": n, "default_oos_avg_r": md,
+                "most_chosen": dict(zip(keys, most)) if most else {}}
 
     def _sim(self, i, plan, iv, is_call=None):
         """Simulate one planned trade entering at bar i (decision on bar i-1)."""
@@ -384,6 +405,7 @@ class RealBacktest:
             plan["is_call"] if is_call is None else is_call,
             strike, iv, dte, plan["risk_frac"], plan["reward_frac"],
             self.bar_minutes, self.asset.lot_size,
+            max_hold_minutes=self.max_hold, iv_path=self.iv_path,
         )
 
     def _pnl_report(self, trades, min_c, n_random=200, seed=7) -> dict:
@@ -470,7 +492,7 @@ class RealBacktest:
             import yfinance as yf
         except ImportError:
             print(f"{RED}yfinance not installed. Run: pip install yfinance{R}")
-            return None, None, None, None, None, None
+            return (None,) * 7
 
         ticker_sym = SYMBOL_MAP.get(symbol.upper(), f"{symbol}.NS")
         period = PERIOD_MAP.get(interval, "60d")
@@ -483,7 +505,7 @@ class RealBacktest:
 
             if df.empty:
                 print(f"{RED}No data returned for {ticker_sym}{R}")
-                return None, None, None, None, None, None
+                return (None,) * 7
 
             if df.index.tz is not None:
                 df.index = df.index.tz_localize(None)
@@ -497,12 +519,25 @@ class RealBacktest:
             volumes = df["Volume"].values.astype(np.float64)
             timestamps = [ts.to_pydatetime() for ts in df.index]
 
+            # Real implied vol for Indian index options: India VIX (30-day NIFTY IV).
+            # shortcut: VIX is 30-day IV, weekly ATM IV differs (term structure);
+            # swap for per-strike IV once historical option data is available.
+            iv = None
+            if get_asset(symbol).exchange in ("NSE", "BSE") and symbol.upper() != "RELIANCE":
+                vdf = yf.Ticker("^INDIAVIX").history(period=period, interval=interval)
+                if not vdf.empty:
+                    if vdf.index.tz is not None:
+                        vdf.index = vdf.index.tz_localize(None)
+                    v = vdf["Close"].reindex(df.index).ffill().bfill()
+                    if v.notna().all():
+                        iv = v.values.astype(np.float64) / 100.0
+
             print(f"  Downloaded {len(closes)} candles")
-            return closes, highs, lows, opens, volumes, timestamps
+            return closes, highs, lows, opens, volumes, timestamps, iv
 
         except Exception as e:
             print(f"{RED}Download failed: {e}{R}")
-            return None, None, None, None, None, None
+            return (None,) * 7
 
     def _calc_forward(self, closes, idx, option_type, offsets=(1, 2, 3, 5, 10, 15, 30)):
         base = float(closes[idx - 1])
@@ -745,11 +780,30 @@ def main():
         help="1m (7 days), 2m (60 days), 5m (60 days)",
     )
     parser.add_argument("--days", type=int, default=60)
+    parser.add_argument(
+        "--walk-forward", action="store_true",
+        help="tune key knobs on past days, report only unseen-day results",
+    )
+    parser.add_argument("--train-days", type=int, default=10)
+    parser.add_argument("--test-days", type=int, default=5)
 
     args = parser.parse_args()
 
     bt = RealBacktest()
-    bt.run(symbol=args.symbol, interval=args.interval, days=args.days)
+    if not args.walk_forward:
+        bt.run(symbol=args.symbol, interval=args.interval, days=args.days)
+        return
+    if bt.prepare(args.symbol, args.interval, args.days):
+        bt.walk_forward(WF_GRID, args.train_days, args.test_days)
+
+
+# Knobs walk-forward is allowed to tune (everything else stays at config defaults)
+WF_GRID = {
+    "trade_filter.score_threshold": [45.0, 50.0, 55.0, 60.0],
+    "trade_filter.require_big_candle": [True, False],
+    "risk.sl_noise_k": [0.0, 1.0, 1.5],
+    "risk.sl_move_frac": [0.5, 1.0],
+}
 
 
 if __name__ == "__main__":

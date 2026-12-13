@@ -29,3 +29,11 @@ def test_rally_hits_target():
 def test_both_levels_in_one_bar_takes_stop():
     r = _run([S, S], [S + 400, S], [S - 400, S], [S, S])
     assert r.exit_reason == "STOP" and r.exit_idx == 0 and r.pnl_rs < 0
+
+
+def test_iv_crush_hurts_long_option():
+    flat = [S] * 10
+    const = _run(flat, flat, flat, flat, risk_frac=0.9, reward_frac=5)
+    crush = _run(flat, flat, flat, flat, risk_frac=0.9, reward_frac=5,
+                 iv_path=np.linspace(0.12, 0.08, 10))
+    assert crush.pnl_rs < const.pnl_rs
