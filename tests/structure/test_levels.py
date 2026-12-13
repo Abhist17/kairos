@@ -110,3 +110,19 @@ class TestEdgeCases:
         result = analyzer.analyze(closes, highs, lows, volumes)
         assert len(result.levels) == 0
         assert len(result.zones) == 0
+
+
+def test_session_aware_previous_day_levels():
+    import numpy as np
+    from engine.structure.levels import StructureAnalyzer
+
+    older = np.full(50, 200.0)  # two sessions ago: must be ignored
+    prev = np.linspace(90, 110, 50)
+    today = np.full(20, 100.0)
+    c = np.concatenate([older, prev, today])
+    r = StructureAnalyzer().analyze(
+        c, c + 1, c - 1, np.zeros_like(c), 100.0, bars_today=20, bars_per_session=50
+    )
+    by_label = {lv.label: lv.price for lv in r.levels}
+    assert by_label["PDH"] == 111 and by_label["PDL"] == 89 and by_label["PDC"] == 110
+    assert "VOL_NODE" not in by_label  # zero volume -> no fake nodes

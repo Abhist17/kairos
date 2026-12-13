@@ -49,7 +49,11 @@ class StructureAnalyzer:
         lows: FloatArray,
         volumes: FloatArray,
         current_price: float | None = None,
+        bars_today: int | None = None,
+        bars_per_session: int = 375,
     ) -> StructureResult:
+        """bars_today: how many trailing bars belong to today's session. When given,
+        PDH/PDL/PDC come from the previous session and OR/VWAP from today only."""
         n = len(closes)
         if n < self.opening_range_candles + 10:
             return StructureResult()
@@ -60,10 +64,20 @@ class StructureAnalyzer:
         # --- Detect all raw levels ---
         levels: list[PriceLevel] = []
 
-        levels.extend(self._previous_day_levels(highs, lows, closes))
-        levels.extend(self._opening_range(highs, lows))
-        levels.extend(self._vwap(closes, volumes))
-        levels.extend(self._volume_nodes(closes, volumes))
+        if bars_today and 0 < bars_today < n:
+            t0 = n - bars_today
+            p0 = max(0, t0 - bars_per_session)
+            if t0 - p0 >= 10:
+                levels.extend(self._session_levels(highs[p0:t0], lows[p0:t0], closes[p0:t0]))
+            if bars_today >= self.opening_range_candles:  # only once the OR is complete
+                levels.extend(self._opening_range(highs[t0:], lows[t0:]))
+            levels.extend(self._vwap(closes[t0:], volumes[t0:]))
+            levels.extend(self._volume_nodes(closes[p0:], volumes[p0:]))
+        else:
+            levels.extend(self._previous_day_levels(highs, lows, closes))
+            levels.extend(self._opening_range(highs, lows))
+            levels.extend(self._vwap(closes, volumes))
+            levels.extend(self._volume_nodes(closes, volumes))
         levels.extend(self._swing_points(highs, lows))
 
         if not levels:
@@ -141,6 +155,16 @@ class StructureAnalyzer:
             PriceLevel(price=pdc, label="PDC", strength=1.0),
         ]
 
+    def _session_levels(
+        self, highs: FloatArray, lows: FloatArray, closes: FloatArray
+    ) -> list[PriceLevel]:
+        """Real previous-session high / low / close."""
+        return [
+            PriceLevel(price=float(np.max(highs)), label="PDH", strength=1.5),
+            PriceLevel(price=float(np.min(lows)), label="PDL", strength=1.5),
+            PriceLevel(price=float(closes[-1]), label="PDC", strength=1.0),
+        ]
+
     def _opening_range(self, highs: FloatArray, lows: FloatArray) -> list[PriceLevel]:
         """Opening range from first N candles."""
         or_highs = highs[: self.opening_range_candles]
@@ -166,7 +190,8 @@ class StructureAnalyzer:
         self, closes: FloatArray, volumes: FloatArray
     ) -> list[PriceLevel]:
         """High-volume price nodes from volume profile."""
-        if len(closes) < 20:
+        # No volume (e.g. yfinance index data) would make every bin a "node"
+        if len(closes) < 20 or np.sum(volumes) <= 0:
             return []
 
         price_min = float(np.min(closes))

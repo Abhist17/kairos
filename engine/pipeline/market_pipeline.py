@@ -95,8 +95,20 @@ class MarketPipeline:
         # 2. Compression
         comp = self.comp_det.detect(closes, highs, lows)
 
-        # 3. Structure
-        struct = self.struct_ana.analyze(closes, highs, lows, volumes, price)
+        # 3. Structure — session-aware when the timestamp is inside market hours
+        # shortcut: bars_today assumes no missing bars today; pass it from candle
+        # timestamps if the feed has gaps.
+        mins_open = (ts - ts.replace(hour=9, minute=15, second=0, microsecond=0)).total_seconds() / 60
+        bars_today = int(mins_open // self.bar_minutes) + 1 if 0 <= mins_open < 375 else None
+        struct = self.struct_ana.analyze(
+            closes,
+            highs,
+            lows,
+            volumes,
+            price,
+            bars_today=bars_today,
+            bars_per_session=int(375 / self.bar_minutes),
+        )
 
         # 4. IV
         iv = self.iv_clf.classify(iv_series)
