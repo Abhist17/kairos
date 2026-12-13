@@ -11,6 +11,8 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from data.collectors.assets import get_asset
+
 
 class TradeTracker:
     def __init__(self, db_path: str = "data/storage/trades.db"):
@@ -33,7 +35,8 @@ class TradeTracker:
                 target REAL,
                 exit_price REAL,
                 exit_reason TEXT,
-                pnl REAL,
+                pnl REAL,  -- points per unit (exit - entry); x quantity = ₹
+                quantity INTEGER,
                 signal_confidence REAL,
                 signal_feasibility REAL,
                 signal_survival REAL,
@@ -47,7 +50,17 @@ class TradeTracker:
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Migrate DBs created before quantity existed (old rows keep NULL = 1 lot)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(trades)")}
+        if "quantity" not in cols:
+            self.conn.execute("ALTER TABLE trades ADD COLUMN quantity INTEGER")
         self.conn.commit()
+
+    @staticmethod
+    def pnl_rs(trade) -> float:
+        """₹ P&L before charges: points x quantity (NULL quantity = 1 lot)."""
+        qty = trade["quantity"] or get_asset(trade["symbol"]).lot_size
+        return (trade["pnl"] or 0.0) * qty
 
     def log_entry(
         self,
@@ -64,16 +77,18 @@ class TradeTracker:
         bias: str = "",
         separation: float = 0.0,
         notes: str = "",
+        quantity: int | None = None,  # default: 1 lot of the symbol
     ) -> int:
         now = datetime.now().isoformat()
+        quantity = quantity or get_asset(symbol).lot_size
         cursor = self.conn.execute(
             """
             INSERT INTO trades (
                 timestamp, symbol, strike, option_type, action,
                 entry_price, stoploss, target,
                 signal_confidence, signal_feasibility, signal_survival,
-                regime, bias, thesis_separation, status, entry_time, notes
-            ) VALUES (?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+                regime, bias, thesis_separation, status, entry_time, notes, quantity
+            ) VALUES (?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
             """,
             (
                 now,
@@ -91,6 +106,7 @@ class TradeTracker:
                 separation,
                 now,
                 notes,
+                quantity,
             ),
         )
         self.conn.commit()
@@ -150,13 +166,11 @@ class TradeTracker:
                 "total_pnl": 0,
             }
 
-        wins = self.conn.execute(
-            "SELECT COUNT(*) FROM trades WHERE status = 'CLOSED' AND pnl > 0"
-        ).fetchone()[0]
-
-        row = self.conn.execute(
-            "SELECT AVG(pnl), SUM(pnl) FROM trades WHERE status = 'CLOSED'"
-        ).fetchone()
+        rows = self.conn.execute(
+            "SELECT symbol, pnl, quantity FROM trades WHERE status = 'CLOSED'"
+        ).fetchall()
+        wins = sum(1 for r in rows if (r["pnl"] or 0) > 0)
+        rupees = [self.pnl_rs(r) for r in rows]
 
         return {
             "total": total,
@@ -164,8 +178,8 @@ class TradeTracker:
             "wins": wins,
             "losses": closed - wins,
             "win_rate": round(wins / closed * 100, 1),
-            "avg_pnl": round(row[0] or 0, 2),
-            "total_pnl": round(row[1] or 0, 2),
+            "avg_pnl": round(sum(rupees) / closed, 2),  # ₹, before charges
+            "total_pnl": round(sum(rupees), 2),
         }
 
     def print_summary(self):
@@ -190,7 +204,7 @@ class TradeTracker:
         print(f"  Losses:       {RED}{stats['losses']}{R}")
         print(f"  Win rate:     {wr_color}{stats['win_rate']:.1f}%{R}")
         print(f"  Avg P&L:      {pnl_color}₹{stats['avg_pnl']:.2f}{R}")
-        print(f"  Total P&L:    {pnl_color}{B}₹{stats['total_pnl']:.2f}{R}")
+        print(f"  Total P&L:    {pnl_color}{B}₹{stats['total_pnl']:.2f}{R}  (before charges)")
         print(f"{'=' * 60}\n")
 
     def close(self):

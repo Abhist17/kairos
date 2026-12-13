@@ -28,7 +28,8 @@ def main():
 {B}Kairos Trade Logger{R}
 
   {CYN}Log an entry:{R}
-    python trade_log.py entry NIFTY 24500 CE 148.50 104 237
+    python trade_log.py entry NIFTY 24500 CE 148.50 104 237   (1 lot)
+    python trade_log.py entry NIFTY 24500 CE 148.50 104 237 --qty 130
 
   {CYN}Log an exit:{R}
     python trade_log.py exit <trade_id> <exit_price> <reason>
@@ -42,6 +43,12 @@ def main():
     python trade_log.py stats
 """)
         return
+
+    qty = None  # optional "--qty N" anywhere on the line; default 1 lot
+    if "--qty" in sys.argv:
+        k = sys.argv.index("--qty")
+        qty = int(sys.argv[k + 1])
+        del sys.argv[k : k + 2]
 
     tracker = TradeTracker()
     cmd = sys.argv[1].lower()
@@ -71,6 +78,7 @@ def main():
             stoploss=sl,
             target=target,
             notes=notes,
+            quantity=qty,
         )
 
         rr = (target - entry) / (entry - sl) if entry > sl else 0
@@ -98,13 +106,16 @@ def main():
         ).fetchone()
 
         if trade:
-            pnl = trade["pnl"]
+            pnl = tracker.pnl_rs(trade)
             pnl_color = GRN if pnl > 0 else RED
             emoji = "✅" if pnl > 0 else "❌"
             print(f"\n  {emoji} Trade #{tid} closed")
             print(f"    {trade['symbol']} {trade['strike']:.0f} {trade['option_type']}")
             print(f"    Entry: ₹{trade['entry_price']:.2f}  →  Exit: ₹{exit_price:.2f}")
-            print(f"    P&L: {pnl_color}{B}₹{pnl:.2f}{R}  ({reason})\n")
+            print(
+                f"    P&L: {pnl_color}{B}₹{pnl:,.2f}{R}  "
+                f"({trade['pnl']:+.2f} pts x {trade['quantity'] or 'lot'})  ({reason})\n"
+            )
 
     elif cmd == "open":
         trades = tracker.get_open_trades()
