@@ -9,11 +9,11 @@ Delta Acceleration Window:
   High = delta will accelerate significantly if the move happens.
   Low = delta barely changes, you're paying for nothing.
 
-Gamma/Theta Efficiency:
-  gamma / |theta|
-  How much acceleration do you get per unit of time decay?
-  High = good. Low = theta is eating you alive relative to what
-  gamma gives you if the move happens.
+Gamma/Theta Efficiency (dimensionless):
+  0.5 * gamma * expected_move^2 / (|theta_per_min| * hold_minutes)
+  Gamma P&L of the expected move vs decay paid over the hold.
+  Under Black-Scholes this equals (expected_move / move-implied-by-IV)^2,
+  so < 1 means the option already prices in more movement than you expect.
 
 Theta Survival:
   estimated_edge / |theta_per_minute|
@@ -34,8 +34,10 @@ class OptionEfficiencyEngine:
         min_gamma_theta: float = 0.5,
         min_move_feasibility: float = 0.8,
         min_theta_survival: float = 5.0,  # minutes
-        min_delta_accel: float = 0.1,
+        min_delta_accel: float = 0.05,
+        hold_minutes: float = 15.0,
     ):
+        self.hold_minutes = hold_minutes
         self.min_gamma_theta = min_gamma_theta
         self.min_move_feasibility = min_move_feasibility
         self.min_theta_survival = min_theta_survival
@@ -63,8 +65,9 @@ class OptionEfficiencyEngine:
         # Gamma/Theta efficiency
         theta_per_min = abs(theta) / 375.0 if theta != 0 else 0.0
         gamma_theta = 0.0
-        if abs(theta) > 1e-8:
-            gamma_theta = abs(gamma) / abs(theta) * 100  # scale for readability
+        if theta_per_min > 1e-10:
+            convexity = 0.5 * abs(gamma) * expected_move**2
+            gamma_theta = convexity / (theta_per_min * self.hold_minutes)
 
         # Theta survival: minutes until theta eats the edge
         theta_survival = float("inf")

@@ -14,7 +14,9 @@ from engine.flow.pressure import PressureAnalyzer
 from engine.scoring.thesis import ThesisEngine
 from engine.state_machine.machine import EntryStateMachine
 from engine.features.multi_timeframe import MultiTimeframe
+from engine.core.enums import MarketBias
 from engine.features.volatility import atr
+from engine.options.greeks import TRADING_MIN_PER_YEAR, bs, minutes_to_expiry
 from data.models.market_state import (
     MarketState,
     RegimeMetrics,
@@ -41,8 +43,9 @@ ATR_MULTIPLIER = {
 
 
 class MarketPipeline:
-    def __init__(self, config: RegimeConfig | None = None):
+    def __init__(self, config: RegimeConfig | None = None, bar_minutes: float = 1.0):
         self.config = config or RegimeConfig()
+        self.bar_minutes = bar_minutes
         self.regime_clf = RegimeClassifier(self.config)
         self.comp_det = CompressionDetector()
         self.struct_ana = StructureAnalyzer()
@@ -57,6 +60,16 @@ class MarketPipeline:
     def min_candles(self) -> int:
         return self.config.vol_percentile_window + self.config.lookback
 
+    def _rv_proxy(self, closes: FloatArray, window: int = 20) -> FloatArray:
+        """Rolling realised vol, annualised for this bar size. Proxy for IV only."""
+        rets = np.diff(np.log(closes))
+        if len(rets) < 2:
+            return np.full(max(1, len(rets)), 0.15)
+        w = min(window, len(rets))
+        sd = np.lib.stride_tricks.sliding_window_view(rets, w).std(axis=1, ddof=1)
+        sd = np.concatenate([np.full(w - 1, sd[0]), sd])
+        return sd * np.sqrt(TRADING_MIN_PER_YEAR / self.bar_minutes)
+
     def process(
         self,
         closes: FloatArray,
@@ -67,20 +80,14 @@ class MarketPipeline:
         iv_series: FloatArray | None = None,
         symbol: str = "NIFTY",
         timestamp: datetime | None = None,
+        dte_minutes: float | None = None,
     ) -> MarketState:
         n = len(closes)
         price = float(closes[-1])
         ts = timestamp or datetime.now()
 
         if iv_series is None:
-            rets = np.diff(np.log(closes)) if n > 1 else np.array([0.0])
-            rolling = np.array(
-                [
-                    np.std(rets[max(0, i - 20) : i], ddof=1) if i > 1 else 0.01
-                    for i in range(1, len(rets) + 1)
-                ]
-            )
-            iv_series = rolling * np.sqrt(93750)
+            iv_series = self._rv_proxy(closes)
 
         # 1. Regime
         reg = self.regime_clf.classify(closes, highs, lows)
@@ -103,23 +110,20 @@ class MarketPipeline:
         else:
             expected_move = float(np.std(np.diff(closes[-20:]))) * 3 if n > 21 else 10.0
 
-        # 5. Options Efficiency
+        # 5. Options Efficiency — real BS greeks of the ATM contract on the bias side
         strike = round(price / 50) * 50
-        dte_min = max(60.0, 375.0)
-        moneyness = abs(price - strike) / price
-        syn_delta = max(0.1, 0.5 - moneyness * 5)
-        syn_gamma = max(0.001, 0.05 - moneyness)
-        syn_theta = -(0.5 + iv.current_iv * 2)
-        syn_vega = max(0.1, 5.0 - moneyness * 20)
+        dte_min = dte_minutes if dte_minutes is not None else minutes_to_expiry(ts)
+        sigma = iv.current_iv if iv.current_iv > 0 else 0.15
+        g = bs(price, strike, sigma, dte_min, is_call=reg.bias != MarketBias.BEARISH)
         req_move = abs(price - strike) + 5.0
 
         opt = self.opt_eng.evaluate(
             spot=price,
             strike=strike,
-            delta=syn_delta,
-            gamma=syn_gamma,
-            theta=syn_theta,
-            vega=syn_vega,
+            delta=g.delta,
+            gamma=g.gamma,
+            theta=g.theta_per_min * 375.0,  # engine takes per-day (375 trading min)
+            vega=g.vega,
             expected_move=expected_move,
             required_move=req_move,
             dte_minutes=dte_min,

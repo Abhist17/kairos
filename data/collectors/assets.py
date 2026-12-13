@@ -18,18 +18,22 @@ class AssetConfig:
     currency: str  # INR, USD
     lot_size: int  # contract lot size
     exchange: str  # NSE, MCX, COMEX, CRYPTO
+    expiry_weekday: int = 1  # Mon=0 .. Thu=3; NIFTY weekly = Tuesday (since Sep 2025)
+    monthly_expiry: bool = False  # True = only the last expiry_weekday of the month
 
 
 ASSETS = {
     # Indian Index Options
     "NIFTY": AssetConfig(
-        "NIFTY", "^NSEI", "NSE:NIFTY", 50, "index_option", "INR", 25, "NSE"
+        "NIFTY", "^NSEI", "NSE:NIFTY", 50, "index_option", "INR", 65, "NSE"
     ),
     "BANKNIFTY": AssetConfig(
-        "BANKNIFTY", "^NSEBANK", "NSE:BANKNIFTY", 100, "index_option", "INR", 15, "NSE"
+        "BANKNIFTY", "^NSEBANK", "NSE:BANKNIFTY", 100, "index_option", "INR", 30, "NSE",
+        monthly_expiry=True,
     ),
     "SENSEX": AssetConfig(
-        "SENSEX", "^BSESN", "BSE:SENSEX", 100, "index_option", "INR", 10, "BSE"
+        "SENSEX", "^BSESN", "BSE:SENSEX", 100, "index_option", "INR", 20, "BSE",
+        expiry_weekday=3,
     ),
     "FINNIFTY": AssetConfig(
         "FINNIFTY",
@@ -38,8 +42,9 @@ ASSETS = {
         50,
         "index_option",
         "INR",
-        25,
+        60,
         "NSE",
+        monthly_expiry=True,
     ),
     # Gold
     "GOLD": AssetConfig(

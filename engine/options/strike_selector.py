@@ -1,14 +1,23 @@
 """
-Kairos Engine — Strike Selector V3
+Kairos Engine — Strike Selector V4
 
-Adapts to any index level (NIFTY 25K, SENSEX 77K, BTC 60K).
-No hard premium range — picks best gamma-per-rupee in the
-₹50-200 zone when possible, falls back to best available.
+Prices every candidate with real Black-Scholes in trading time
+(engine.options.greeks), with the actual minutes to expiry.
+
+Exits are tied to the UNDERLYING, not to a flat % of premium:
+  stop   = option value if spot moves `sl_move_frac * expected_move` against us
+  target = option value if spot moves `expected_move` in our favour
+both repriced after `hold_minutes` of decay. R:R is whatever that gives;
+trades below `min_rr` are rejected.
+
+gamma_theta_ratio = convexity gain of the expected move / decay over the hold
+                  = 0.5 * gamma * move^2 / (|theta_per_min| * hold_minutes)
+  > 1  -> the move's gamma P&L alone out-earns theta over the hold.
 """
 
-import math
 from dataclasses import dataclass
 from engine.core.enums import MarketBias
+from engine.options.greeks import bs
 
 
 @dataclass
@@ -42,6 +51,12 @@ class TradeSignal:
     confidence: float
     reason: str
     all_candidates: list[StrikeCandidate]
+    delta: float = 0.0
+    iv: float = 0.0
+    dte_minutes: float = 0.0
+    lots: int = 0  # filled by the signal generator's risk manager
+    quantity: int = 0
+    max_loss: float = 0.0  # ₹ at stop, for `quantity`
 
 
 class StrikeSelector:
@@ -49,15 +64,17 @@ class StrikeSelector:
         self,
         strike_step: float = 50.0,
         n_candidates: int = 8,
-        risk_pct: float = 0.30,
-        target_multiplier: float = 2.0,
         min_survival: float = 5.0,
+        hold_minutes: float = 15.0,
+        sl_move_frac: float = 0.5,
+        min_rr: float = 1.2,
     ):
         self.strike_step = strike_step
         self.n_candidates = n_candidates
-        self.risk_pct = risk_pct
-        self.target_multiplier = target_multiplier
         self.min_survival = min_survival
+        self.hold_minutes = hold_minutes
+        self.sl_move_frac = sl_move_frac
+        self.min_rr = min_rr
 
     def select(
         self,
@@ -71,7 +88,7 @@ class StrikeSelector:
         symbol: str = "NIFTY",
     ) -> TradeSignal | None:
 
-        if bias == MarketBias.NEUTRAL:
+        if bias == MarketBias.NEUTRAL or iv <= 0 or dte_minutes <= 0:
             return None
 
         option_type = "CE" if bias == MarketBias.BULLISH else "PE"
@@ -79,14 +96,10 @@ class StrikeSelector:
 
         candidates = []
         for i in range(-2, self.n_candidates):
-            if option_type == "CE":
-                strike = atm + i * self.strike_step
-            else:
-                strike = atm - i * self.strike_step
-
+            step = i * self.strike_step
+            strike = atm + step if option_type == "CE" else atm - step
             if strike <= 0:
                 continue
-
             cand = self._evaluate(
                 spot, strike, option_type, expected_move, iv, dte_minutes
             )
@@ -96,32 +109,48 @@ class StrikeSelector:
         if not candidates:
             return None
 
+        # gamma-per-rupee has no natural scale: rank it against the chain
+        best_gpr = max(c.gamma_per_rupee for c in candidates) or 1.0
+        for c in candidates:
+            c.score = round(c.score + 0.15 * c.gamma_per_rupee / best_gpr, 4)
+
         candidates.sort(key=lambda c: c.score, reverse=True)
         best = candidates[0]
 
         if best.theta_survival_minutes < self.min_survival:
             return None
 
-        sl_premium = best.estimated_premium * (1 - self.risk_pct)
-        risk_amount = best.estimated_premium - sl_premium
-        target_premium = best.estimated_premium + risk_amount * self.target_multiplier
-        rr = self.target_multiplier
+        is_call = option_type == "CE"
+        sign = 1.0 if is_call else -1.0
+        later = max(1.0, dte_minutes - self.hold_minutes)
+        sl_spot = spot - sign * self.sl_move_frac * expected_move
+        tgt_spot = spot + sign * expected_move
+        sl_premium = bs(sl_spot, best.strike, iv, later, is_call).price
+        target_premium = bs(tgt_spot, best.strike, iv, later, is_call).price
+
+        risk = best.estimated_premium - sl_premium
+        reward = target_premium - best.estimated_premium
+        if risk <= 0 or reward <= 0:
+            return None
+        rr = reward / risk
+        if rr < self.min_rr:
+            return None
 
         confidence = min(
             1.0,
             (
                 0.25 * min(best.move_feasibility, 2.0) / 2.0
-                + 0.20 * min(best.gamma_theta_ratio / 10, 1.0)
+                + 0.20 * min(best.gamma_theta_ratio / 1.5, 1.0)
                 + 0.20 * regime_confidence
                 + 0.20 * min(thesis_separation / 0.3, 1.0)
-                + 0.15 * min(best.gamma_per_rupee * 500, 1.0)
+                + 0.15 * best.gamma_per_rupee / best_gpr
             ),
         )
 
         reason = (
             f"{best.moneyness} ₹{best.estimated_premium:.0f}, "
             f"feas={best.move_feasibility:.2f}, "
-            f"γ/θ={best.gamma_theta_ratio:.1f}"
+            f"γ/θ={best.gamma_theta_ratio:.2f}, dte={dte_minutes:.0f}m"
         )
 
         return TradeSignal(
@@ -138,23 +167,17 @@ class StrikeSelector:
             confidence=round(confidence, 3),
             reason=reason,
             all_candidates=candidates[:5],
+            delta=best.estimated_delta,
+            iv=iv,
+            dte_minutes=dte_minutes,
         )
 
     def _evaluate(self, spot, strike, option_type, expected_move, iv, dte_minutes):
-        dte_years = dte_minutes / (375 * 365)
-        if dte_years <= 0 or iv <= 0:
-            return None
-
         distance = abs(spot - strike)
-        distance_pct = distance / spot
-        if distance_pct > 0.04:
+        if distance / spot > 0.04:
             return None
 
-        if option_type == "CE":
-            itm_amount = spot - strike
-        else:
-            itm_amount = strike - spot
-
+        itm_amount = spot - strike if option_type == "CE" else strike - spot
         if abs(itm_amount) < self.strike_step * 0.5:
             moneyness = "ATM"
         elif itm_amount > 0:
@@ -166,55 +189,25 @@ class StrikeSelector:
         else:
             moneyness = "OTM3"
 
-        d1 = (math.log(spot / strike) + 0.5 * iv**2 * dte_years) / (
-            iv * math.sqrt(dte_years)
-        )
-        d2 = d1 - iv * math.sqrt(dte_years)
+        g = bs(spot, strike, iv, dte_minutes, option_type == "CE")
+        premium = max(g.price, 0.5)
+        decay_per_min = abs(g.theta_per_min)
 
-        nd1 = 0.5 * (1 + math.erf(d1 / math.sqrt(2)))
-        nd2 = 0.5 * (1 + math.erf(d2 / math.sqrt(2)))
+        needed = max(1.0, -itm_amount)  # points to reach the strike (1 if ITM/ATM)
+        move_feas = min(expected_move / needed, 5.0)
 
-        if option_type == "CE":
-            delta = nd1
-            premium = spot * nd1 - strike * nd2
-        else:
-            delta = nd1 - 1
-            premium = strike * (1 - nd2) - spot * (1 - nd1)
+        hold_decay = decay_per_min * self.hold_minutes
+        convexity = 0.5 * g.gamma * expected_move**2
+        gt_ratio = convexity / hold_decay if hold_decay > 1e-10 else 999.0
 
-        premium = max(premium, 0.5)
-
-        gamma = math.exp(-0.5 * d1**2) / (
-            spot * iv * math.sqrt(2 * math.pi * dte_years)
-        )
-
-        theta = -(spot * iv * math.exp(-0.5 * d1**2)) / (
-            2 * math.sqrt(2 * math.pi * dte_years) * 365
-        )
-
-        # Move feasibility
-        if option_type == "CE":
-            needed = max(0.1, strike - spot)
-        else:
-            needed = max(0.1, spot - strike)
-
-        if moneyness in ("ATM", "ITM"):
-            move_feas = min(expected_move / max(needed, 1.0), 5.0)
-        else:
-            move_feas = expected_move / needed if needed > 0 else 0.0
-
-        gt_ratio = abs(gamma / theta) * 100 if abs(theta) > 1e-10 else 999
-
-        theta_per_min = abs(theta) / 375 if theta != 0 else 0
         edge = premium * 0.10
-        survival = edge / theta_per_min if theta_per_min > 1e-10 else 9999
+        survival = edge / decay_per_min if decay_per_min > 1e-10 else 9999.0
 
-        gamma_per_rupee = gamma / premium if premium > 0 else 0
-
+        # gamma_per_rupee term (0.15) is added in select(), relative to the chain
         score = (
             0.30 * min(move_feas / 2.0, 1.0)
-            + 0.25 * min(gt_ratio / 15, 1.0)
+            + 0.25 * min(gt_ratio / 1.5, 1.0)
             + 0.15 * min(survival / 20, 1.0)
-            + 0.15 * min(gamma_per_rupee * 500, 1.0)
             + 0.15 * (1.0 if moneyness in ("ATM", "OTM1") else 0.5)
         )
 
@@ -223,12 +216,12 @@ class StrikeSelector:
             option_type=option_type,
             moneyness=moneyness,
             estimated_premium=round(premium, 2),
-            estimated_delta=round(abs(delta), 4),
-            estimated_gamma=round(gamma, 6),
-            estimated_theta=round(theta, 4),
+            estimated_delta=round(abs(g.delta), 4),
+            estimated_gamma=round(g.gamma, 6),
+            estimated_theta=round(g.theta_per_min, 4),
             move_feasibility=round(move_feas, 3),
-            gamma_theta_ratio=round(gt_ratio, 2),
+            gamma_theta_ratio=round(gt_ratio, 3),
             theta_survival_minutes=round(min(survival, 9999), 1),
-            gamma_per_rupee=round(gamma_per_rupee, 6),
+            gamma_per_rupee=g.gamma / premium,
             score=round(score, 4),
         )
