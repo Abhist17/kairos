@@ -27,7 +27,8 @@ from engine.pipeline.signal_generator import SignalGenerator, format_signal, Tra
 from engine.options.oi_gravity import OIGravityTracker
 from engine.options.gamma_map import GammaGravityMap
 from data.collectors.csv_loader import CSVLoader
-from data.collectors.assets import interval_minutes
+from data.collectors.assets import get_asset, interval_minutes
+from engine.options.greeks import bs
 from dashboard import render
 
 B = "\033[1m"
@@ -59,6 +60,8 @@ class PaperTrade:
     estimated_pnl: float = 0.0
     candles_held: int = 0
     survival_limit: float = 30.0  # minutes
+    iv: float = 0.15
+    dte_minutes: float = 375.0
 
 
 @dataclass
@@ -87,12 +90,15 @@ class PaperSession:
                 target_premium=signal.target_premium,
                 confidence=signal.confidence,
                 delta=delta,
-                survival_limit=signal.survival_minutes,
+                survival_limit=min(signal.survival_minutes, 30.0),
+                iv=signal.iv or 0.15,
+                dte_minutes=signal.dte_minutes or 375.0,
             )
         )
 
-    def update(self, current_spot: float, current_time: datetime):
-        """Check all open trades against current price."""
+    def update(self, current_spot: float, current_time: datetime) -> list[PaperTrade]:
+        """Check all open trades against current price. Returns trades closed now."""
+        closed_now = []
         for trade in self.open_trades:
             trade.candles_held += 1
 
@@ -107,38 +113,30 @@ class PaperSession:
             trade.max_favorable_spot = max(trade.max_favorable_spot, favorable)
             trade.max_adverse_spot = max(trade.max_adverse_spot, max(0, adverse))
 
-            # Estimate premium change from spot move
-            spot_move = current_spot - trade.entry_spot
-            if trade.option_type == "PE":
-                spot_move = -spot_move
+            # Reprice with Black-Scholes: delta, gamma AND time decay
+            elapsed = (current_time - trade.signal_time).total_seconds() / 60
+            current_premium = bs(
+                current_spot,
+                trade.strike,
+                trade.iv,
+                max(1.0, trade.dte_minutes - elapsed),
+                trade.option_type == "CE",
+            ).price
 
-            premium_change = spot_move * trade.delta
-            current_premium = trade.estimated_premium + premium_change
-
-            # Check target
             if current_premium >= trade.target_premium:
                 trade.status = "WIN_TARGET"
-                trade.exit_spot = current_spot
-                trade.exit_time = current_time
-                trade.estimated_pnl = trade.target_premium - trade.estimated_premium
-                continue
-
-            # Check stoploss
-            if current_premium <= trade.stoploss_premium:
+            elif current_premium <= trade.stoploss_premium:
                 trade.status = "LOSS_SL"
-                trade.exit_spot = current_spot
-                trade.exit_time = current_time
-                trade.estimated_pnl = trade.stoploss_premium - trade.estimated_premium
-                continue
-
-            # Check time expiry
-            elapsed = (current_time - trade.signal_time).total_seconds() / 60
-            if elapsed > trade.survival_limit:
+            elif elapsed > trade.survival_limit:
                 trade.status = "EXPIRED"
-                trade.exit_spot = current_spot
-                trade.exit_time = current_time
-                trade.estimated_pnl = premium_change
+            else:
                 continue
+            # Exit at the polled price (a stop can fill worse than its level)
+            trade.exit_spot = current_spot
+            trade.exit_time = current_time
+            trade.estimated_pnl = current_premium - trade.estimated_premium
+            closed_now.append(trade)
+        return closed_now
 
     def print_status(self):
         open_t = self.open_trades
@@ -286,6 +284,7 @@ def main():
         return
 
     min_c = sig_gen.min_candles
+    lot_size = get_asset(args.symbol).lot_size
     total_ticks = 0
 
     try:
@@ -316,8 +315,9 @@ def main():
                 timestamp=ts,
             )
 
-            # Update open paper trades
-            session.update(price, ts)
+            # Update open paper trades; realised P&L feeds the daily loss limit
+            for closed in session.update(price, ts):
+                sig_gen.record_pnl(closed.estimated_pnl * lot_size)
 
             oi_result = oi_tracker.analyze(price)
             gm_result = gamma_map.estimate(price, iv=state.iv.current_iv or 0.15)
