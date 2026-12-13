@@ -53,3 +53,10 @@ def test_monthly_last_tuesday():
     assert next_expiry(datetime(2026, 12, 1, 16, 0), monthly=True) == datetime(
         2026, 12, 29, 15, 30
     )
+
+
+def test_holiday_expiry_moves_to_previous_day():
+    # Tue 2026-11-24 is a holiday -> expiry Mon 2026-11-23
+    assert next_expiry(datetime(2026, 11, 20, 10, 0)) == datetime(2026, 11, 23, 15, 30)
+    # Fri 2026-12-25 holiday is skipped when counting: Thu 24th 15:00 -> Tue 29th
+    assert minutes_to_expiry(datetime(2026, 12, 24, 15, 0)) == 30 + 375 * 2  # Mon 28 + Tue 29

@@ -10,12 +10,28 @@ short-dated options badly, which is why everything goes through here.
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 TRADING_MIN_PER_DAY = 375
 TRADING_MIN_PER_YEAR = 252 * TRADING_MIN_PER_DAY
 MARKET_OPEN = time(9, 15)
 MARKET_CLOSE = time(15, 30)
+
+# NSE F&O weekday holidays. Expiry falling on one moves to the previous trading day.
+# shortcut: one year hardcoded (source: NSE holiday list via tickertape, Dec 2025);
+# add next year's circular each December.
+NSE_HOLIDAYS = frozenset(
+    date.fromisoformat(d)
+    for d in (
+        "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03",
+        "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14",
+        "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
+    )
+)
+
+
+def is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in NSE_HOLIDAYS
 
 
 @dataclass(frozen=True)
@@ -80,7 +96,7 @@ def bs(
 
 def _session_minutes_left(now: datetime) -> float:
     """Trading minutes left today from `now` (0 outside Mon-Fri / after close)."""
-    if now.weekday() >= 5:
+    if not is_trading_day(now.date()):
         return 0.0
     open_dt = datetime.combine(now.date(), MARKET_OPEN)
     close_dt = datetime.combine(now.date(), MARKET_CLOSE)
@@ -90,19 +106,20 @@ def _session_minutes_left(now: datetime) -> float:
 
 def next_expiry(now: datetime, weekday: int = 1, monthly: bool = False) -> datetime:
     """Next expiry at 15:30. weekday: Mon=0 .. Thu=3. monthly = last such weekday.
-
-    shortcut: ignores exchange holidays (expiry then moves a day earlier);
-    pass dte_minutes from a real holiday calendar when one is wired in.
-    """
+    A holiday expiry moves to the previous trading day."""
     naive = now.replace(tzinfo=None)
     day = naive.date()
     for _ in range(45):
         is_expiry_day = day.weekday() == weekday and (
             not monthly or (day + timedelta(days=7)).month != day.month
         )
-        expiry_dt = datetime.combine(day, MARKET_CLOSE)
-        if is_expiry_day and expiry_dt > naive:
-            return expiry_dt
+        if is_expiry_day:
+            actual = day
+            while not is_trading_day(actual):
+                actual -= timedelta(days=1)
+            expiry_dt = datetime.combine(actual, MARKET_CLOSE)
+            if expiry_dt > naive:
+                return expiry_dt
         day += timedelta(days=1)
     raise ValueError("no expiry found within 45 days")
 
@@ -116,7 +133,7 @@ def minutes_to_expiry(now: datetime, weekday: int = 1, monthly: bool = False) ->
     total = _session_minutes_left(naive)
     day = naive.date() + timedelta(days=1)
     while day <= expiry.date():
-        if day.weekday() < 5:
+        if is_trading_day(day):
             total += TRADING_MIN_PER_DAY
         day += timedelta(days=1)
     return max(1.0, total)
