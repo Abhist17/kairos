@@ -19,9 +19,8 @@ Score components (0-100):
   - Time quality (0-10): 1-3 PM bonus
   - Option efficiency (0-10): contract is mathematically sound
 
-Signal threshold: 50/100 = fire
-This means a TREND_EXPANSION(25) + good ER(15) + decent separation(12)
-= 52 → signal, even without perfect momentum or prime time.
+Signal threshold: TradeFilterConfig.score_threshold (default 45, chosen by
+walk-forward out-of-sample: python -m backtest.real_backtest --walk-forward).
 """
 
 import numpy as np

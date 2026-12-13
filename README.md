@@ -82,10 +82,34 @@ uvicorn api.main:app --reload --port 8000
 - Two baselines the strategy must beat: same times / opposite side, and the
   same trades at **random times** (200 draws → p-value for timing skill)
 
-**What is still modelled, not real:** option prices come from BS with IV held
-at entry (no historical option chain, no IV crush), and IV itself is a
-realised-vol proxy unless live NSE chain IV is available. Treat results as a
-filter for bad ideas, not proof of profit.
+### Walk-forward (how the defaults were chosen)
+
+```bash
+python -m backtest.real_backtest --interval 5m --walk-forward --train-days 15 --test-days 5
+```
+
+Market state is computed once per bar; each config in `WF_GRID` is replayed
+over it. For every fold the best config on the past `train-days` is scored on
+the next `test-days` it has never seen. Only those unseen-day numbers count.
+
+Results on NIFTY, Sep–Dec 2026, India VIX as IV, 1 lot, all costs:
+
+| Run | Trades | Avg R | Note |
+|---|---|---|---|
+| Old defaults (score 50, big-candle filter, tight stop), unseen days | 51 | −0.145R | before tuning |
+| Walk-forward, unseen days | 43 | −0.017R | honest out-of-sample number |
+| New defaults, full period (5m) | 40 | +0.059R, PF 1.19, ₹+3,227 | params picked on this data |
+| New defaults vs same trades at random times | | p = 0.005 | timing beats random |
+
+Read this as "the costly mistakes are gone and the timing signal is real",
+not "this is profitable": ~0R after costs, small samples, one market regime.
+Re-run walk-forward on every new month of data before trusting the defaults.
+
+**What is still modelled, not real:** option prices come from Black-Scholes,
+not a historical option chain. IV follows India VIX bar by bar (so IV crush is
+priced), but VIX is 30-day IV and weekly ATM IV differs, especially near expiry.
+No bid-ask beyond the fixed slippage. Treat results as a filter for bad ideas,
+not proof of profit.
 
 Lot sizes (NIFTY 65, BANKNIFTY 30, FINNIFTY 60, SENSEX 20) live in
 `data/collectors/assets.py`. Account size and risk % live in
@@ -130,6 +154,9 @@ Every threshold is documented with WHY, not just WHAT. Dealer gamma is always la
 - [x] CSV Data Loader
 - [x] REST API + WebSocket
 - [x] Terminal Dashboard
-- [ ] Real broker data connector
+- [x] Black-Scholes in trading time + NSE expiry/holiday calendar
+- [x] Option P&L backtest with costs, baselines, walk-forward
+- [ ] Historical option-chain data (broker API) to replace BS + VIX in backtests
+- [ ] Real broker data / execution connector
 - [ ] Vanna / Charm flow
-- [ ] ML on labelled setup data
+- [ ] ML on labelled setup data (needs ~500+ trades first)
