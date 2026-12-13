@@ -11,6 +11,7 @@ python live.py --broker yfinance --symbol SENSEX --tv-alerts
 
 import argparse
 import numpy as np
+from dotenv import load_dotenv
 import time
 import sys
 import os
@@ -24,6 +25,8 @@ from data.collectors.assets import get_asset, interval_minutes
 from data.storage.setup_memory import SetupMemory
 from engine.core.enums import EntryWindow
 from dashboard import render
+
+load_dotenv()  # TELEGRAM_BOT_TOKEN etc. from a local, gitignored .env
 
 B = "\033[1m"
 R = "\033[0m"
