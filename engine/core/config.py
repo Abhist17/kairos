@@ -39,10 +39,12 @@ class TradeFilterConfig:
     confirmation_candles: int = 2
     min_thesis_separation: float = 0.20
 
-    # Signal generator score gate (0-100) and pre-filters
-    score_threshold: float = 50.0
+    # Signal generator score gate (0-100) and pre-filters.
+    # 45 / big-candle off / sl_noise_k 1.0 = what walk-forward picked out-of-sample
+    # on NIFTY Sep-Dec 2026 (2m and 5m, India VIX IV). Re-run --walk-forward on new data.
+    score_threshold: float = 45.0
     min_day_range_pts: float = 50.0  # skip quiet days
-    require_big_candle: bool = True  # last bar must be > big_candle_mult x avg bar
+    require_big_candle: bool = False  # last bar must be > big_candle_mult x avg bar
     big_candle_mult: float = 1.2
 
 
@@ -55,7 +57,7 @@ class RiskConfig:
     hold_minutes: float = 15.0  # planned hold used to price SL/target
     max_hold_minutes: float = 30.0  # forced time exit
     sl_move_frac: float = 0.5  # stop = this x expected move against us...
-    sl_noise_k: float = 0.0  # ...but at least k x IV-implied 1-sd move over the hold
+    sl_noise_k: float = 1.0  # ...but at least k x IV-implied 1-sd move over the hold
     min_rr: float = 1.2
 
 

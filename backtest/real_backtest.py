@@ -799,7 +799,7 @@ def main():
 
 # Knobs walk-forward is allowed to tune (everything else stays at config defaults)
 WF_GRID = {
-    "trade_filter.score_threshold": [45.0, 50.0, 55.0, 60.0],
+    "trade_filter.score_threshold": [40.0, 45.0, 50.0, 55.0],
     "trade_filter.require_big_candle": [True, False],
     "risk.sl_noise_k": [0.0, 1.0, 1.5],
     "risk.sl_move_frac": [0.5, 1.0],
