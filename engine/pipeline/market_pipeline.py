@@ -60,6 +60,12 @@ class MarketPipeline:
     def min_candles(self) -> int:
         return self.config.vol_percentile_window + self.config.lookback
 
+    @property
+    def history_bars(self) -> int:
+        """Bars the pipeline actually reads: previous + current session, plus warm-up.
+        Older bars are dropped: they only slowed each step and added stale swings."""
+        return max(self.min_candles + 10, 2 * int(375 / self.bar_minutes) + 50)
+
     def _rv_proxy(self, closes: FloatArray, window: int = 20) -> FloatArray:
         """Rolling realised vol, annualised for this bar size. Proxy for IV only."""
         rets = np.diff(np.log(closes))
@@ -82,6 +88,13 @@ class MarketPipeline:
         timestamp: datetime | None = None,
         dte_minutes: float | None = None,
     ) -> MarketState:
+        w = self.history_bars
+        if len(closes) > w:
+            closes, highs, lows, opens, volumes = (
+                a[-w:] for a in (closes, highs, lows, opens, volumes)
+            )
+        if iv_series is not None:
+            iv_series = iv_series[-w:]
         n = len(closes)
         price = float(closes[-1])
         ts = timestamp or datetime.now()

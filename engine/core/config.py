@@ -38,20 +38,25 @@ class TradeFilterConfig:
 
     confirmation_candles: int = 2
     min_thesis_separation: float = 0.20
-    min_signal_confidence: float = 0.60  # lowered from 0.60
 
-    # Smart IV: only block in non-trending
-    block_iv_in_non_trend: bool = True
+    # Signal generator score gate (0-100) and pre-filters
+    score_threshold: float = 50.0
+    min_day_range_pts: float = 50.0  # skip quiet days
+    require_big_candle: bool = True  # last bar must be > big_candle_mult x avg bar
+    big_candle_mult: float = 1.2
 
 
 @dataclass(frozen=True)
 class RiskConfig:
     account_size: float = 15000.0
     max_risk_pct: float = 0.03
-    max_positions: int = 1
-    sl_pct: float = 0.30
-    target_multiplier: float = 2.0
     max_premium_pct: float = 0.50
+    # Exits, in UNDERLYING terms (priced into premium by Black-Scholes)
+    hold_minutes: float = 15.0  # planned hold used to price SL/target
+    max_hold_minutes: float = 30.0  # forced time exit
+    sl_move_frac: float = 0.5  # stop = this x expected move against us...
+    sl_noise_k: float = 0.0  # ...but at least k x IV-implied 1-sd move over the hold
+    min_rr: float = 1.2
 
 
 @dataclass(frozen=True)

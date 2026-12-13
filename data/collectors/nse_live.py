@@ -10,7 +10,7 @@ NSE blocks simple requests. We mimic a real browser session:
 import time
 import requests
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timedelta
 from data.models.candle import Candle
 from data.collectors.base import BaseCollector
 
@@ -165,10 +165,15 @@ class NSELiveCollector(BaseCollector):
         if not ticks:
             return self._candles_from_quote(symbol, count)
 
-        # Group ticks into 1-min OHLC bars
+        # Group ticks into `interval` OHLC bars aligned to 09:15 (as exchanges do)
+        from data.collectors.assets import interval_minutes
+
+        m = interval_minutes(interval)
         bars = {}
         for ts, price in ticks:
-            key = ts.replace(second=0, microsecond=0)
+            base = ts.replace(hour=9, minute=15, second=0, microsecond=0)
+            k = int((ts - base).total_seconds() // 60 // m)
+            key = base + timedelta(minutes=k * m)
             if key not in bars:
                 bars[key] = []
             bars[key].append(price)
@@ -188,6 +193,9 @@ class NSELiveCollector(BaseCollector):
                 )
             )
 
+        # Drop the still-forming bar: deciding on it repaints signals
+        if candles and candles[-1].timestamp + timedelta(minutes=m) > datetime.now():
+            candles.pop()
         candles = candles[-count:]
 
         if candles:

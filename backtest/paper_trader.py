@@ -291,7 +291,7 @@ def main():
     try:
         while True:
             candles = collector.get_candles(
-                args.symbol, args.interval, count=max(200, min_c + 20)
+                args.symbol, args.interval, count=sig_gen.pipeline.history_bars
             )
 
             if not candles or len(candles) < min_c:

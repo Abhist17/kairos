@@ -64,7 +64,15 @@ class SignalGenerator:
         self.bar_minutes = bar_minutes
         self.use_news = use_news
         self.pipeline = MarketPipeline(self.config.regime, bar_minutes=bar_minutes)
-        self.selector = StrikeSelector(strike_step=strike_step, min_survival=5.0)
+        rc = self.config.risk
+        self.selector = StrikeSelector(
+            strike_step=strike_step,
+            min_survival=5.0,
+            hold_minutes=rc.hold_minutes,
+            sl_move_frac=rc.sl_move_frac,
+            min_rr=rc.min_rr,
+            sl_noise_k=rc.sl_noise_k,
+        )
         self.risk = RiskManager(self.config.risk)
         self._last_signal_time: datetime | None = None
         self._rejection_reason: str = ""
@@ -117,10 +125,22 @@ class SignalGenerator:
             dte_minutes,
         )
 
-        signal = None
-        self._rejection_reason = ""
+        return state, self.decide(state, closes, highs, lows, now, dte_minutes, symbol)
 
-        # Reset daily counter
+    def decide(
+        self,
+        state: MarketState,
+        closes: FloatArray,
+        highs: FloatArray,
+        lows: FloatArray,
+        now: datetime,
+        dte_minutes: float,
+        symbol: str = "NIFTY",
+    ) -> TradeSignal | None:
+        """Signal decision on an already-computed MarketState.
+        Split from process() so backtests can compute states once and replay
+        decisions cheaply under different configs (walk-forward)."""
+        self._rejection_reason = ""
         today = now.strftime("%Y-%m-%d")
         if today != self._current_date:
             self._current_date = today
@@ -128,19 +148,18 @@ class SignalGenerator:
             self._daily_pnl = 0.0
             self._last_signal_time = None
 
-        if state.entry_window == EntryWindow.OPEN:
-            signal = self._score_and_decide(
-                state,
-                closes,
-                highs,
-                lows,
-                now,
-                dte_minutes,
-                symbol,
-                asset.lot_size,
-            )
-
-        return state, signal
+        if state.entry_window != EntryWindow.OPEN:
+            return None
+        return self._score_and_decide(
+            state,
+            closes,
+            highs,
+            lows,
+            now,
+            dte_minutes,
+            symbol,
+            get_asset(symbol).lot_size,
+        )
 
     def _score_and_decide(
         self,
@@ -198,18 +217,19 @@ class SignalGenerator:
         day_high = float(np.max(highs[start:]))
         day_low = float(np.min(lows[start:]))
         day_range = day_high - day_low
-        if day_range < 50:
-            self._rejection_reason = f"Quiet day ({day_range:.0f} < 50 pts)"
+        if day_range < tf.min_day_range_pts:
+            self._rejection_reason = f"Quiet day ({day_range:.0f} < {tf.min_day_range_pts:.0f} pts)"
             return None
 
         # === BIG CANDLE CHECK ===
         # Only signal when current candles are moving MORE than normal
         # This is the key filter: big candles = real move, small = noise
-        if len(closes) > 20:
+        if tf.require_big_candle and len(closes) > 20:
             recent_candle_size = abs(float(closes[-1]) - float(closes[-2]))
             avg_candle_size = float(np.mean(np.abs(np.diff(closes[-20:]))))
-            if avg_candle_size > 0 and recent_candle_size < avg_candle_size * 1.2:
-                self._rejection_reason = f"Small candle ({recent_candle_size:.1f} < {avg_candle_size * 1.2:.1f} avg)"
+            floor = avg_candle_size * tf.big_candle_mult
+            if avg_candle_size > 0 and recent_candle_size < floor:
+                self._rejection_reason = f"Small candle ({recent_candle_size:.1f} < {floor:.1f} avg)"
                 return None
 
         # === SCORE-BASED EVALUATION ===
@@ -302,7 +322,7 @@ class SignalGenerator:
         score_details.append(f"opt={opt_pts}")
 
         # === THRESHOLD CHECK ===
-        threshold = 50
+        threshold = tf.score_threshold
         self._rejection_reason = (
             f"Score {score:.0f}/{threshold} ({', '.join(score_details)})"
         )

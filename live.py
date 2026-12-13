@@ -118,7 +118,7 @@ def run_live_broker(
     try:
         while True:
             candles = collector.get_candles(
-                symbol, interval, count=max(200, min_candles + 20)
+                symbol, interval, count=sig_gen.pipeline.history_bars
             )
 
             if not candles or len(candles) < min_candles:

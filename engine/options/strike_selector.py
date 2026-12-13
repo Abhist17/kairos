@@ -17,7 +17,9 @@ gamma_theta_ratio = convexity gain of the expected move / decay over the hold
 
 from dataclasses import dataclass
 from engine.core.enums import MarketBias
-from engine.options.greeks import bs
+import math
+
+from engine.options.greeks import TRADING_MIN_PER_YEAR, bs
 
 
 @dataclass
@@ -68,7 +70,9 @@ class StrikeSelector:
         hold_minutes: float = 15.0,
         sl_move_frac: float = 0.5,
         min_rr: float = 1.2,
+        sl_noise_k: float = 0.0,
     ):
+        self.sl_noise_k = sl_noise_k
         self.strike_step = strike_step
         self.n_candidates = n_candidates
         self.min_survival = min_survival
@@ -123,7 +127,10 @@ class StrikeSelector:
         is_call = option_type == "CE"
         sign = 1.0 if is_call else -1.0
         later = max(1.0, dte_minutes - self.hold_minutes)
-        sl_spot = spot - sign * self.sl_move_frac * expected_move
+        # A stop inside normal noise gets hit by noise: floor it at k x 1-sd hold move
+        noise = spot * iv * math.sqrt(self.hold_minutes / TRADING_MIN_PER_YEAR)
+        sl_move = max(self.sl_move_frac * expected_move, self.sl_noise_k * noise)
+        sl_spot = spot - sign * sl_move
         tgt_spot = spot + sign * expected_move
         sl_premium = bs(sl_spot, best.strike, iv, later, is_call).price
         target_premium = bs(tgt_spot, best.strike, iv, later, is_call).price

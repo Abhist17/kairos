@@ -6,6 +6,7 @@ pip install yfinance — that's it. No API key, no account.
 """
 
 import numpy as np
+import pandas as pd
 from data.models.candle import Candle
 from data.collectors.base import BaseCollector
 
@@ -72,6 +73,13 @@ class YFinanceCollector(BaseCollector):
             if df.empty:
                 print(f"  [yfinance] No data for {ticker_symbol}")
                 return []
+
+            # Drop the still-forming bar (compared in the exchange's own timezone)
+            from data.collectors.assets import interval_minutes
+
+            bar = pd.Timedelta(minutes=interval_minutes(interval))
+            if df.index[-1] + bar > pd.Timestamp.now(tz=df.index.tz):
+                df = df.iloc[:-1]
 
             if df.index.tz is not None:
                 df.index = df.index.tz_localize(None)
