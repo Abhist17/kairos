@@ -90,6 +90,12 @@ ASSETS = {
 }
 
 
+def interval_minutes(interval: str) -> float:
+    """'2m' -> 2, '1h' -> 60, '1d' -> 375 (one trading session)."""
+    unit = {"m": 1, "h": 60, "d": 375}[interval[-1].lower()]
+    return float(interval[:-1]) * unit
+
+
 def get_asset(symbol: str) -> AssetConfig:
     key = symbol.upper().replace(" ", "")
     if key in ASSETS:

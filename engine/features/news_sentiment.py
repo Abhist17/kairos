@@ -19,6 +19,7 @@ This is NOT AI/ML sentiment — it's transparent keyword matching.
 You can see exactly WHY the engine thinks news is bullish/bearish.
 """
 
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -55,7 +56,6 @@ BEARISH_KEYWORDS = {
     "conflict": -0.6,
     "attack": -0.7,
     "missile": -0.8,
-    "strike": -0.5,
     "sanctions": -0.6,
     "tensions": -0.5,
     "escalat": -0.7,
@@ -143,6 +143,20 @@ NEWS_QUERIES = [
     "India economy",
     "global markets today",
 ]
+
+
+# Word-start matching: plain substring made "war" hit "software"/"towards" and
+# "escalat" hit "de-escalation". Stems may continue; other words take simple suffixes.
+_STEMS = {"escalat", "de-escalat", "optimis", "crude oil ris"}
+_PATTERNS = {
+    kw: (
+        re.compile(
+            r"(?<![\w-])" + re.escape(kw) + (r"\w*" if kw in _STEMS else r"(?:s|es|ed|d|ing)?\b")
+        ),
+        w,
+    )
+    for kw, w in {**BEARISH_KEYWORDS, **BULLISH_KEYWORDS}.items()
+}
 
 
 class NewsSentimentAnalyzer:
@@ -283,13 +297,8 @@ class NewsSentimentAnalyzer:
         total_score = 0.0
         matched = []
 
-        for keyword, weight in BEARISH_KEYWORDS.items():
-            if keyword in title_lower:
-                total_score += weight
-                matched.append(f"{keyword}({weight:+.1f})")
-
-        for keyword, weight in BULLISH_KEYWORDS.items():
-            if keyword in title_lower:
+        for keyword, (pattern, weight) in _PATTERNS.items():
+            if pattern.search(title_lower):
                 total_score += weight
                 matched.append(f"{keyword}({weight:+.1f})")
 

@@ -23,10 +23,10 @@ class RegimeConfig:
 
 @dataclass(frozen=True)
 class TradeFilterConfig:
-    opening_range_skip_minutes: int = 30
+    opening_range_skip_minutes: int = 15
     market_open_hour: int = 9
     market_open_minute: int = 15
-    signal_cooldown_minutes: int = 30
+    signal_cooldown_minutes: int = 10
 
     # Accept TREND_EXPANSION + TREND_EXHAUSTION
     # Exhaustion still has direction — scalpers profit from it

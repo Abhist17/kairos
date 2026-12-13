@@ -10,6 +10,7 @@ python live.py --broker yfinance --symbol SENSEX --tv-alerts
 """
 
 import argparse
+import numpy as np
 import time
 import sys
 import os
@@ -19,7 +20,7 @@ from engine.pipeline.signal_generator import SignalGenerator, format_signal
 from engine.options.oi_gravity import OIGravityTracker
 from engine.options.gamma_map import GammaGravityMap
 from data.collectors.csv_loader import CSVLoader
-from data.collectors.assets import get_asset
+from data.collectors.assets import get_asset, interval_minutes
 from data.storage.setup_memory import SetupMemory
 from engine.core.enums import EntryWindow
 from dashboard import render
@@ -60,10 +61,15 @@ def run_live_broker(
     collector, symbol, interval, poll_seconds, tv_alerts=False, telegram_alerts=False
 ):
     asset = get_asset(symbol)
-    sig_gen = SignalGenerator(strike_step=asset.strike_step)
+    sig_gen = SignalGenerator(
+        strike_step=asset.strike_step,
+        bar_minutes=interval_minutes(interval),
+        use_news=True,
+    )
     oi_tracker = OIGravityTracker(strike_step=asset.strike_step)
     gamma_map = GammaGravityMap(strike_step=asset.strike_step)
     memory = SetupMemory(db_path="data/storage/live_setups.db")
+    atm_iv_history: list[float] = []  # real ATM IV from the chain, one per poll
 
     # Optional integrations
     tv = None
@@ -126,18 +132,33 @@ def run_live_broker(
             price = float(closes[-1])
             total_ticks += 1
 
+            strikes = call_oi = put_oi = None
+            if use_real_oi:
+                chain = collector.get_option_chain(symbol)
+                if chain:
+                    strikes = np.array(sorted(chain), dtype=np.float64)
+                    call_oi = np.array([chain[k]["ce_oi"] for k in strikes], dtype=np.float64)
+                    put_oi = np.array([chain[k]["pe_oi"] for k in strikes], dtype=np.float64)
+                    atm = min(chain, key=lambda k: abs(k - price))
+                    ivs = [v for v in (chain[atm]["ce_iv"], chain[atm]["pe_iv"]) if v > 0]
+                    if ivs:
+                        atm_iv_history.append(sum(ivs) / len(ivs) / 100.0)  # NSE gives %
+
+            # Real IV once there is enough history for the classifier; RV proxy before
+            iv_series = np.array(atm_iv_history) if len(atm_iv_history) >= 30 else None
+
             state, signal = sig_gen.process(
                 closes,
                 highs,
                 lows,
                 opens,
                 volumes,
+                iv_series=iv_series,
                 symbol=symbol,
                 timestamp=candles[-1].timestamp,
             )
 
             if use_real_oi:
-                strikes, call_oi, put_oi = collector.get_oi_arrays(symbol)
                 if strikes is not None:
                     oi_result = oi_tracker.analyze(price, call_oi, put_oi, strikes)
                     gm_result = gamma_map.estimate(

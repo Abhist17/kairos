@@ -6,8 +6,8 @@ Prevents blowing up on a single trade.
 
 Usage:
     rm = RiskManager(account_size=100000)
-    size = rm.calculate_lots(premium=150, sl_premium=105, lot_size=25)
-    # → 1 lot (risk = (150-105)*25 = ₹1125, within 2% of 1L)
+    size = rm.calculate(premium=150, sl_premium=105, lot_size=65)
+    # → 0 lots, rejected: 1 lot risks (150-105)*65 = ₹2925 > 3% of 1L
 """
 
 from dataclasses import dataclass
@@ -61,26 +61,20 @@ class RiskManager:
             int(max_capital / premium_per_lot) if premium_per_lot > 0 else 0
         )
 
-        lots = max(1, min(max_lots_by_risk, max_lots_by_capital))
+        # Never round up to 1 lot: if one lot breaks the limit, the trade is rejected.
+        lots = min(max_lots_by_risk, max_lots_by_capital)
         quantity = lots * lot_size
         total_risk = risk_per_lot * lots
         total_premium = premium * quantity
         risk_pct = total_risk / cfg.account_size * 100
 
-        approved = True
-        reason = "OK"
-
-        if total_risk > max_risk:
-            lots = max(1, int(max_risk / risk_per_lot))
-            quantity = lots * lot_size
-            total_risk = risk_per_lot * lots
-            total_premium = premium * quantity
-            risk_pct = total_risk / cfg.account_size * 100
-            reason = f"Capped to {lots} lot(s) by risk limit"
-
-        if total_premium > cfg.account_size:
-            approved = False
-            reason = f"Premium ₹{total_premium:,.0f} exceeds account"
+        approved = lots >= 1
+        if approved:
+            reason = "OK"
+        elif max_lots_by_risk < 1:
+            reason = f"1 lot risks ₹{risk_per_lot:,.0f} > max ₹{max_risk:,.0f}"
+        else:
+            reason = f"1 lot costs ₹{premium_per_lot:,.0f} > max ₹{max_capital:,.0f}"
 
         return PositionSize(
             lots=lots,

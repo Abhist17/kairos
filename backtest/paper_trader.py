@@ -27,6 +27,7 @@ from engine.pipeline.signal_generator import SignalGenerator, format_signal, Tra
 from engine.options.oi_gravity import OIGravityTracker
 from engine.options.gamma_map import GammaGravityMap
 from data.collectors.csv_loader import CSVLoader
+from data.collectors.assets import interval_minutes
 from dashboard import render
 
 B = "\033[1m"
@@ -265,7 +266,7 @@ def main():
 
     args = parser.parse_args()
 
-    sig_gen = SignalGenerator()
+    sig_gen = SignalGenerator(bar_minutes=interval_minutes(args.interval))
     oi_tracker = OIGravityTracker()
     gamma_map = GammaGravityMap()
     session = PaperSession()

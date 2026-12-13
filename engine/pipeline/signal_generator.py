@@ -33,6 +33,10 @@ from engine.core.enums import EntryWindow, MarketBias, MarketRegime
 from engine.core.types import FloatArray
 from engine.features.volatility import atr
 from engine.features.news_sentiment import NewsSentimentAnalyzer
+from engine.core.config import EngineConfig
+from engine.options.greeks import minutes_to_expiry
+from engine.options.risk_manager import RiskManager
+from data.collectors.assets import get_asset
 from data.models.market_state import MarketState
 
 
@@ -47,9 +51,21 @@ ATR_MULTIPLIER = {
 
 
 class SignalGenerator:
-    def __init__(self, strike_step: float = 50.0):
-        self.pipeline = MarketPipeline()
+    def __init__(
+        self,
+        strike_step: float = 50.0,
+        bar_minutes: float = 1.0,
+        config: EngineConfig | None = None,
+        use_news: bool = False,
+    ):
+        # use_news=False by default: headlines are fetched LIVE, so in a backtest
+        # they would score past candles with today's news (lookahead).
+        self.config = config or EngineConfig()
+        self.bar_minutes = bar_minutes
+        self.use_news = use_news
+        self.pipeline = MarketPipeline(self.config.regime, bar_minutes=bar_minutes)
         self.selector = StrikeSelector(strike_step=strike_step, min_survival=5.0)
+        self.risk = RiskManager(self.config.risk)
         self._last_signal_time: datetime | None = None
         self._rejection_reason: str = ""
         self._signal_count_today: int = 0
@@ -65,6 +81,10 @@ class SignalGenerator:
     def last_rejection(self) -> str:
         return self._rejection_reason
 
+    def record_pnl(self, pnl: float) -> None:
+        """Feed realised ₹ P&L of a closed trade so the daily loss limit can act."""
+        self._daily_pnl += pnl
+
     def process(
         self,
         closes: FloatArray,
@@ -75,8 +95,15 @@ class SignalGenerator:
         iv_series: FloatArray | None = None,
         symbol: str = "NIFTY",
         timestamp: datetime | None = None,
-        dte_minutes: float = 375.0,
+        dte_minutes: float | None = None,
     ) -> tuple[MarketState, TradeSignal | None]:
+
+        now = timestamp or datetime.now()
+        asset = get_asset(symbol)
+        if dte_minutes is None:
+            dte_minutes = minutes_to_expiry(
+                now, asset.expiry_weekday, asset.monthly_expiry
+            )
 
         state = self.pipeline.process(
             closes,
@@ -87,11 +114,11 @@ class SignalGenerator:
             iv_series,
             symbol,
             timestamp,
+            dte_minutes,
         )
 
         signal = None
         self._rejection_reason = ""
-        now = timestamp or datetime.now()
 
         # Reset daily counter
         today = now.strftime("%Y-%m-%d")
@@ -110,6 +137,7 @@ class SignalGenerator:
                 now,
                 dte_minutes,
                 symbol,
+                asset.lot_size,
             )
 
         return state, signal
@@ -123,32 +151,38 @@ class SignalGenerator:
         now,
         dte_minutes,
         symbol,
+        lot_size,
     ) -> TradeSignal | None:
+        tf = self.config.trade_filter
+        disc = self.config.discipline
 
         # === HARD BLOCKS (only things that absolutely must block) ===
 
-        # Opening range: first 30 min is chaos
-        market_open = now.replace(hour=9, minute=15, second=0)
+        market_open = now.replace(
+            hour=tf.market_open_hour, minute=tf.market_open_minute, second=0
+        )
         mins_open = (now - market_open).total_seconds() / 60
-        if 0 < mins_open < 15:
-            self._rejection_reason = f"Opening range ({mins_open:.0f}m)"
+        mins_to_close = 375 - mins_open
+        if mins_open < tf.opening_range_skip_minutes:
+            self._rejection_reason = f"Opening range / pre-market ({mins_open:.0f}m)"
+            return None
+        # No new entries when the session can't fit the planned hold + exit buffer
+        if mins_to_close < disc.closing_avoid_minutes + self.selector.hold_minutes:
+            self._rejection_reason = f"Too close to close ({mins_to_close:.0f}m left)"
             return None
 
-        # Cooldown: 20 min between signals
         if self._last_signal_time:
             elapsed = (now - self._last_signal_time).total_seconds() / 60
-            if elapsed < 10:
+            if elapsed < tf.signal_cooldown_minutes:
                 self._rejection_reason = f"Cooldown ({elapsed:.0f}m)"
                 return None
 
-        # Max 3 signals per day
-        if self._signal_count_today >= 3:
-            self._rejection_reason = "Max 3 signals today"
+        if self._signal_count_today >= disc.hard_max_trades:
+            self._rejection_reason = f"Max {disc.hard_max_trades} signals today"
             return None
 
-        # Daily loss limit
-        if self._daily_pnl <= -1200:
-            self._rejection_reason = "Daily loss limit ₹1200"
+        if self._daily_pnl <= -disc.daily_loss_limit:
+            self._rejection_reason = f"Daily loss limit ₹{disc.daily_loss_limit:.0f}"
             return None
 
         # Must have a direction
@@ -159,10 +193,10 @@ class SignalGenerator:
 
         # === ACTIVE DAY CHECK ===
         # Skip quiet days. Only signal when NIFTY moved 50+ pts today.
-        candles_today = max(1, int(mins_open / 2))  # 2m candles
+        candles_today = max(1, int(mins_open / self.bar_minutes))
         start = max(0, len(closes) - candles_today)
-        day_high = float(np.max(closes[start:]))
-        day_low = float(np.min(closes[start:]))
+        day_high = float(np.max(highs[start:]))
+        day_low = float(np.min(lows[start:]))
         day_range = day_high - day_low
         if day_range < 50:
             self._rejection_reason = f"Quiet day ({day_range:.0f} < 50 pts)"
@@ -236,8 +270,10 @@ class SignalGenerator:
         score += time_pts
         score_details.append(f"time={time_pts}")
 
-        # 6. News sentiment (0-10)
+        # 6. News sentiment (0-10), live only
         try:
+            if not self.use_news:
+                raise LookupError("news disabled")
             news = self.news.analyze()
             news_score = news.overall_score  # -1 to +1
             # Bullish news + bullish bias = bonus. Bearish news + bearish bias = bonus.
@@ -300,6 +336,15 @@ class SignalGenerator:
             self._rejection_reason = "No suitable strike"
             return None
 
+        size = self.risk.calculate(
+            signal.estimated_premium, signal.stoploss_premium, lot_size
+        )
+        signal.lots = size.lots
+        signal.quantity = size.quantity
+        signal.max_loss = size.total_risk
+        if not size.approved:
+            signal.reason += f" | SIZE REJECTED: {size.reason}"
+
         self._last_signal_time = now
         self._signal_count_today += 1
         self._rejection_reason = ""
@@ -336,6 +381,11 @@ def format_signal(signal: TradeSignal) -> str:
         f"{'':>{24 - len(f'{signal.confidence:.0%}')}}{side_color}║{R}",
         f"  {B}{side_color}╚══════════════════════════════════════════════════════════╝{R}",
     ]
+    size_color = RED if signal.lots < 1 else GRN
+    lines.append(
+        f"  {size_color}Size: {signal.lots} lot(s) = {signal.quantity} qty"
+        f"  │  Max loss ₹{signal.max_loss:,.0f}  │  {signal.reason}{R}"
+    )
 
     for c in signal.all_candidates[:3]:
         flag = " ◀" if c.strike == signal.strike else ""
