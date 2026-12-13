@@ -39,6 +39,7 @@ class OIGravityResult:
     max_pain: float  # strike where total OI loss is minimized
     pcr_overall: float  # total put OI / total call OI
     strike_data: list[StrikeOI] = field(default_factory=list)
+    synthetic: bool = False  # True = made-up OI (no chain), not market data
 
 
 class OIGravityTracker:
@@ -59,7 +60,8 @@ class OIGravityTracker:
         Analyze OI distribution. If no real data provided,
         generates synthetic OI centered around spot.
         """
-        if strikes is None or call_oi is None or put_oi is None:
+        synthetic = strikes is None or call_oi is None or put_oi is None
+        if synthetic:
             strikes, call_oi, put_oi = self._synthetic_oi(spot)
 
         n = len(strikes)
@@ -123,6 +125,7 @@ class OIGravityTracker:
             max_pain=round(max_pain, 2),
             pcr_overall=round(pcr, 2),
             strike_data=strike_data,
+            synthetic=synthetic,
         )
 
     def _calc_max_pain(

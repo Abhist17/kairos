@@ -141,7 +141,8 @@ def render(state: MarketState, oi_result, gamma_result, idx: int, total: int):
     )
 
     # OI Gravity
-    print(f"\n  {DIM}── OI Gravity (ESTIMATED) ──{R}")
+    oi_tag = "SYNTHETIC — no chain data" if oi_result.synthetic else "ESTIMATED"
+    print(f"\n  {DIM}── OI Gravity ({oi_tag}) ──{R}")
     print(
         f"  Call Gravity: {oi_result.call_gravity:.0f}  "
         f"Put Gravity: {oi_result.put_gravity:.0f}  "

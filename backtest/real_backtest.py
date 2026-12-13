@@ -20,7 +20,12 @@ import numpy as np
 from pathlib import Path
 from engine.core.enums import EntryWindow
 
+from datetime import time as dtime
+
 from engine.pipeline.signal_generator import SignalGenerator
+from engine.options.greeks import minutes_to_expiry
+from data.collectors.assets import get_asset, interval_minutes
+from backtest.execution import simulate
 
 
 B = "\033[1m"
@@ -83,6 +88,12 @@ class RealBacktest:
                 fwd_5 REAL, fwd_10 REAL, fwd_15 REAL, fwd_30 REAL,
                 max_favorable REAL,
                 max_adverse REAL,
+                entry_premium REAL,
+                exit_premium REAL,
+                exit_reason TEXT,
+                pnl_rs REAL,
+                costs_rs REAL,
+                r_multiple REAL,
                 direction_correct INTEGER,
                 hit_target INTEGER,
                 hit_stoploss INTEGER,
@@ -136,17 +147,37 @@ class RealBacktest:
         print(f"  Price:   {closes[0]:,.2f} → {closes[-1]:,.2f}")
 
         # Run pipeline
-        sig_gen = SignalGenerator()
+        self.bar_minutes = bar_minutes = interval_minutes(interval)
+        self.asset = asset = get_asset(symbol)
+        sig_gen = SignalGenerator(strike_step=asset.strike_step, bar_minutes=bar_minutes)
         min_c = sig_gen.min_candles
         total = len(closes)
         signals = []
+        trades = []  # simulated fills, one position at a time
         total_states = 0
+        self.ohlc = (opens, highs, lows, closes)
+        self.timestamps = timestamps
+
+        # Last bar a trade entered at k may be held to: same day, <= 15:20
+        day_last = {}
+        for k, t in enumerate(timestamps):
+            if t.time() <= dtime(15, 20):
+                day_last[t.date()] = k
+        self.last_idx = [day_last.get(t.date(), -1) for t in timestamps]
+        self.iv_at = np.full(total, 0.15)
+        busy_until = -1
+        pending_pnl: list[tuple[int, float]] = []
 
         print(f"\n  Running pipeline on {total - min_c} candles...\n")
 
         progress_step = max(1, (total - min_c) // 40)
 
         for i in range(min_c, total):
+            # Realised P&L only reaches the loss limit once the trade has exited
+            for exit_idx, pnl in [p for p in pending_pnl if p[0] < i]:
+                sig_gen.record_pnl(pnl)
+                pending_pnl.remove((exit_idx, pnl))
+
             c = closes[:i]
             h = highs[:i]
             lo = lows[:i]
@@ -162,6 +193,7 @@ class RealBacktest:
                 symbol=symbol,
                 timestamp=timestamps[i - 1],
             )
+            self.iv_at[i] = state.iv.current_iv or 0.15
 
             # Count gates ready
             gates_ready = sum(1 for g in state.state_machine.gates if g.ready)
@@ -207,34 +239,34 @@ class RealBacktest:
                 else:
                     direction_ok = 1 if fwd_5 < 0 else 0
 
-                # Would SL or target have been hit?
-                # Approximate: premium moves ~delta * spot_move
-                delta = (
-                    signal.all_candidates[0].estimated_delta
-                    if signal.all_candidates
-                    else 0.5
-                )
-                sl_dist = signal.estimated_premium - signal.stoploss_premium
-                tgt_dist = signal.target_premium - signal.estimated_premium
-
-                sl_spot_needed = sl_dist / delta if delta > 0 else 999
-                tgt_spot_needed = tgt_dist / delta if delta > 0 else 999
-
-                hit_tgt = 1 if abs(max_fav) >= tgt_spot_needed else 0
-                hit_sl = 1 if abs(max_adv) >= sl_spot_needed else 0
-
-                # Result classification
-                if hit_tgt and not hit_sl:
-                    result = "WIN_TARGET"
-                elif hit_tgt and hit_sl:
-                    # Check which came first (simplified: use 5-candle check)
-                    result = "MIXED"
-                elif hit_sl:
-                    result = "LOSS_SL"
-                elif direction_ok:
-                    result = "WIN_PARTIAL"
+                # Simulated fill: next bar open, BS repricing, costs
+                tr = None
+                if i <= busy_until:
+                    result = "SKIPPED_POSITION_OPEN"
                 else:
-                    result = "LOSS_DIRECTION"
+                    risk_frac = 1 - signal.stoploss_premium / signal.estimated_premium
+                    reward_frac = signal.target_premium / signal.estimated_premium - 1
+                    atm = round(signal.spot / asset.strike_step) * asset.strike_step
+                    plan = dict(
+                        is_call=signal.option_type == "CE",
+                        offset=signal.strike - atm,
+                        risk_frac=risk_frac,
+                        reward_frac=reward_frac,
+                    )
+                    tr = self._sim(i, plan, signal.iv)
+                    result = {
+                        None: "SKIPPED_NO_FILL",
+                        "TARGET": "WIN_TARGET",
+                        "STOP": "LOSS_STOP",
+                        "TIME": "TIME_EXIT",
+                        "EOD": "EOD_EXIT",
+                    }[tr.exit_reason if tr else None]
+                if tr:
+                    busy_until = tr.exit_idx
+                    pending_pnl.append((tr.exit_idx, tr.pnl_rs))
+                    trades.append({**plan, "i": i, "iv": signal.iv, "res": tr})
+                hit_tgt = int(bool(tr) and tr.exit_reason == "TARGET")
+                hit_sl = int(bool(tr) and tr.exit_reason == "STOP")
 
                 self.conn.execute(
                     """INSERT INTO signals
@@ -242,9 +274,10 @@ class RealBacktest:
                         premium, stoploss, target, confidence, feasibility,
                         gamma_theta, survival_minutes, regime, thesis_separation,
                         fwd_1, fwd_2, fwd_3, fwd_5, fwd_10, fwd_15, fwd_30,
-                        max_favorable, max_adverse, direction_correct,
+                        max_favorable, max_adverse, entry_premium, exit_premium,
+                        exit_reason, pnl_rs, costs_rs, r_multiple, direction_correct,
                         hit_target, hit_stoploss, result)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         str(timestamps[i - 1]),
                         i,
@@ -276,6 +309,12 @@ class RealBacktest:
                         fwd.get(30, 0),
                         max_fav,
                         max_adv,
+                        tr.entry_premium if tr else None,
+                        tr.exit_premium if tr else None,
+                        tr.exit_reason if tr else None,
+                        tr.pnl_rs if tr else None,
+                        tr.costs_rs if tr else None,
+                        tr.r_multiple if tr else None,
                         direction_ok,
                         hit_tgt,
                         hit_sl,
@@ -328,7 +367,103 @@ class RealBacktest:
         self.conn.commit()
         print(f"\r  [{'█' * 40}] 100%  Done.{' ' * 30}")
 
-        return self._print_report(signals, total_states, symbol, interval, timestamps)
+        pnl = self._pnl_report(trades, min_c)
+        report = self._print_report(signals, total_states, symbol, interval, timestamps)
+        return {**report, **pnl}
+
+    def _sim(self, i, plan, iv, is_call=None):
+        """Simulate one planned trade entering at bar i (decision on bar i-1)."""
+        o, h, lo, c = self.ohlc
+        step = self.asset.strike_step
+        strike = round(float(c[i - 1]) / step) * step + plan["offset"]
+        dte = minutes_to_expiry(
+            self.timestamps[i], self.asset.expiry_weekday, self.asset.monthly_expiry
+        )
+        return simulate(
+            o, h, lo, c, i, self.last_idx[i],
+            plan["is_call"] if is_call is None else is_call,
+            strike, iv, dte, plan["risk_frac"], plan["reward_frac"],
+            self.bar_minutes, self.asset.lot_size,
+        )
+
+    def _pnl_report(self, trades, min_c, n_random=200, seed=7) -> dict:
+        """P&L per 1 lot, plus two baselines that the edge must beat:
+        flipped direction at the same times, and same trades at random times."""
+        print(f"\n{B}{CYN}{'=' * 80}{R}")
+        print(f"{B}{CYN}  SIMULATED P&L — 1 lot, next-bar fills, BS repricing, costs{R}")
+        print(f"{B}{CYN}{'=' * 80}{R}")
+        if not trades:
+            print(f"  {YEL}No filled trades.{R}")
+            return {"trades": 0}
+
+        res = [t["res"] for t in trades]
+        r = np.array([x.r_multiple for x in res])
+        pnl = np.array([x.pnl_rs for x in res])
+        eq = np.cumsum(pnl)
+        max_dd = float(np.max(np.maximum.accumulate(np.maximum(eq, 0)) - eq))
+        wins, losses = pnl[pnl > 0].sum(), -pnl[pnl < 0].sum()
+        n = len(r)
+        t_stat = float(r.mean() / (r.std(ddof=1) / np.sqrt(n))) if n > 1 and r.std() > 0 else 0.0
+
+        # Baseline 1: same moments, opposite side (mirror strike offset)
+        flipped = []
+        for t in trades:
+            mirror = {**t, "offset": -t["offset"]}
+            fr = self._sim(t["i"], mirror, t["iv"], is_call=not t["is_call"])
+            if fr:
+                flipped.append(fr.r_multiple)
+
+        # Baseline 2: same trade plans at random eligible bars (timing skill test)
+        eligible = [
+            k for k in range(min_c, len(self.timestamps))
+            if dtime(9, 30) <= self.timestamps[k].time() <= dtime(15, 5)
+            and self.last_idx[k] >= k
+        ]
+        rng = np.random.default_rng(seed)
+        rand_means = []
+        for _ in range(n_random):
+            rs = []
+            for t, k in zip(trades, rng.choice(eligible, size=n, replace=True)):
+                rr = self._sim(int(k), t, float(self.iv_at[k]))
+                if rr:
+                    rs.append(rr.r_multiple)
+            if rs:
+                rand_means.append(np.mean(rs))
+        rand_means = np.array(rand_means)
+        p_random = float(np.mean(rand_means >= r.mean())) if len(rand_means) else 1.0
+
+        reasons = {}
+        for x in res:
+            reasons[x.exit_reason] = reasons.get(x.exit_reason, 0) + 1
+        color = GRN if r.mean() > 0 else RED
+        print(f"  Trades:            {n}   (lot = {self.asset.lot_size})")
+        print(f"  Win rate:          {np.mean(pnl > 0):.1%}")
+        print(f"  Avg R / trade:     {color}{r.mean():+.3f}R{R}   (t-stat {t_stat:+.2f})")
+        print(f"  Expectancy:        {color}₹{pnl.mean():+,.0f}{R} per trade")
+        print(f"  Total P&L:         {color}₹{pnl.sum():+,.0f}{R}   costs ₹{sum(x.costs_rs for x in res):,.0f}")
+        print(f"  Profit factor:     {wins / losses:.2f}" if losses > 0 else "  Profit factor:     inf")
+        print(f"  Max drawdown:      ₹{max_dd:,.0f}")
+        print(f"  Exits:             {reasons}")
+        print(f"\n  {B}Baselines (the edge must beat these):{R}")
+        if flipped:
+            print(f"    Opposite side, same times:  {np.mean(flipped):+.3f}R")
+        if len(rand_means):
+            print(
+                f"    Same trades, random times:  {rand_means.mean():+.3f}R "
+                f"(5–95%: {np.percentile(rand_means, 5):+.3f} … {np.percentile(rand_means, 95):+.3f})"
+            )
+            verdict = GRN + "timing edge" if p_random < 0.05 else YEL + "NOT distinguishable from random timing"
+            print(f"    p(random ≥ strategy) = {p_random:.3f}  → {verdict}{R}")
+        if n < 30:
+            print(f"  {YEL}Fewer than 30 trades: none of these numbers are reliable yet.{R}")
+        return {
+            "trades": n,
+            "avg_r": float(r.mean()),
+            "t_stat": t_stat,
+            "total_pnl": float(pnl.sum()),
+            "max_dd": max_dd,
+            "p_vs_random": p_random,
+        }
 
     def _download(self, symbol, interval, days):
         try:

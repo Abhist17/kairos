@@ -55,7 +55,8 @@ class GammaGravityMap:
         iv: float = 0.15,
         dte_years: float = 1 / 365,
     ) -> GammaMapResult:
-        if strikes is None or call_oi is None or put_oi is None:
+        synthetic = strikes is None or call_oi is None or put_oi is None
+        if synthetic:
             atm = round(spot / self.strike_step) * self.strike_step
             half = self.n_strikes // 2
             strikes = np.array(
@@ -124,6 +125,8 @@ class GammaGravityMap:
             note = "ESTIMATED: positive gamma environment (stabilizing)"
         else:
             note = "ESTIMATED: negative gamma environment (destabilizing)"
+        if synthetic:
+            note = "ESTIMATED from SYNTHETIC OI (no option chain) — illustration only"
 
         return GammaMapResult(
             total_gamma_exposure=round(total_gex, 2),

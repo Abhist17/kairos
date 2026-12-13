@@ -61,9 +61,36 @@ python dashboard.py --csv path/to/nifty_1min.csv
 # Backtest with analytics
 python -m backtest.run_backtest
 
+# Real-data backtest with simulated option P&L (yfinance, 60 days of 2m bars)
+python -m backtest.real_backtest --symbol NIFTY --interval 2m
+
 # API
 uvicorn api.main:app --reload --port 8000
 ```
+
+## How the backtest models a trade
+
+`backtest/real_backtest.py` + `backtest/execution.py`:
+
+- Decision on bar *t*'s close, fill at bar *t+1*'s **open** (no same-bar fills)
+- Option repriced with Black-Scholes (`engine/options/greeks.py`, trading-time
+  units) on every bar's high/low, using real minutes-to-expiry
+  (NIFTY weekly = Tuesday, SENSEX = Thursday, BANKNIFTY/FINNIFTY monthly)
+- Stop and target both touched in one bar → counted as the **stop**
+- Forced exit after 30 min or at 15:20; no overnight holds; one position at a time
+- Costs: brokerage, STT, exchange, SEBI, stamp, GST + 0.5 pt slippage per side
+- Two baselines the strategy must beat: same times / opposite side, and the
+  same trades at **random times** (200 draws → p-value for timing skill)
+
+**What is still modelled, not real:** option prices come from BS with IV held
+at entry (no historical option chain, no IV crush), and IV itself is a
+realised-vol proxy unless live NSE chain IV is available. Treat results as a
+filter for bad ideas, not proof of profit.
+
+Lot sizes (NIFTY 65, BANKNIFTY 30, FINNIFTY 60, SENSEX 20) live in
+`data/collectors/assets.py`. Account size and risk % live in
+`engine/core/config.py`: a signal whose 1-lot risk exceeds the limit is
+reported as SIZE REJECTED, never rounded up to 1 lot.
 
 ## API Endpoints
 
