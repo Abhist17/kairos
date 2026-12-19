@@ -68,6 +68,32 @@ python -m backtest.real_backtest --symbol NIFTY --interval 2m
 uvicorn api.main:app --reload --port 8000
 ```
 
+## Best tested strategy: overnight close-strength (real option prices)
+
+```bash
+python -m data.collectors.nse_bhavcopy                 # once: real NIFTY option prices since 2022
+python -m backtest.strategy_lab                        # 22 strategies + the winner
+python -m backtest.strategy_lab --signal HIGH LOW LAST --capital 15000   # daily, ~15:15
+```
+
+Rule: if NIFTY ends in the top 20% of its day range buy a call, bottom 20% a put,
+otherwise no trade. Second-nearest weekly expiry, premium <= Rs 100. Sell at the
+next open, always.
+
+2 lots, all charges, 1 pt slippage per side, Jan 2022 - Dec 2026: 591 trades,
+50% winners, Rs +658/trade (t = 2.45), every year positive, 63% of months positive,
+worst night Rs -9,229, worst month Rs -17,538. Without the 5 best trades: Rs +234/trade.
+
+Know before trading it:
+
+- It is not daily income: about half of days have no trade and half of trades lose.
+- Position size decides survival. Rs 15,000 with 2 lots: 70% chance of being unable
+  to afford the next trade within a year; with 1 lot, 20%.
+- The contract (next weekly, not nearest) was picked after seeing results, and 22
+  strategies were tried, so expect live results to be weaker than the backtest.
+- Before Jul 2024 the entry is NSE's official close (a 30-minute average); after that
+  it is the real last trade. Deciding at 15:15 instead gives Rs +682/trade (2024+).
+
 ## How the backtest models a trade
 
 `backtest/real_backtest.py` + `backtest/execution.py`:

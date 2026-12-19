@@ -18,12 +18,12 @@ MARKET_OPEN = time(9, 15)
 MARKET_CLOSE = time(15, 30)
 
 # NSE F&O weekday holidays. Expiry falling on one moves to the previous trading day.
-# shortcut: one year hardcoded (source: NSE holiday list via tickertape, Dec 2025);
+# shortcut: one year hardcoded (checked against actual NSE trading days to 18 Dec 2026);
 # add next year's circular each December.
 NSE_HOLIDAYS = frozenset(
     date.fromisoformat(d)
     for d in (
-        "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03",
+        "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03",
         "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14",
         "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
     )

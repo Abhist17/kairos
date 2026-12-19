@@ -21,7 +21,7 @@ class CostModel:
     """Indian index options, per round trip. Rates change: check your broker's."""
 
     brokerage_per_order: float = 20.0
-    stt_sell_pct: float = 0.001  # 0.1% of sell-side premium
+    stt_sell_pct: float = 0.0015  # 0.15% of sell-side premium (since 1 Apr 2026)
     exchange_pct: float = 0.0003503  # NSE options txn charge on premium turnover
     sebi_pct: float = 0.000001  # ₹10 per crore
     stamp_buy_pct: float = 0.00003

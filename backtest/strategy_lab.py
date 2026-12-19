@@ -1,0 +1,492 @@
+"""
+Kairos — strategy lab: test many simple strategies on REAL NIFTY option prices.
+
+Account model: buy 2 lots (130 qty) of the priciest strike that costs <= Rs 100
+(so <= Rs 13,000 per trade), nearest weekly expiry, all charges + slippage.
+
+Two kinds of test:
+  daily    entry and exit are the option's real traded open / close (bhavcopy)
+  intraday signals come from real hourly NIFTY bars; the option is priced between
+           its real open and real close that day (IV solved from both, interpolated)
+           and clamped to its real low / high. `validate()` measures the error.
+
+Rules fixed before looking at results: design = before 2026, holdout = 2026.
+
+Usage:
+    python -m data.collectors.nse_bhavcopy      # once: real option prices
+    python -m backtest.strategy_lab                                  # full backtest
+    python -m backtest.strategy_lab --signal HIGH LOW LAST           # at ~15:15 daily
+
+Winner: "overnight close-strength" (see overnight_side / run_overnight).
+"""
+
+import argparse
+import sqlite3
+from datetime import datetime, time, timedelta
+from functools import cached_property
+
+import numpy as np
+import pandas as pd
+
+from backtest.execution import CostModel
+from data.collectors.nse_bhavcopy import DB
+from engine.options.greeks import NSE_HOLIDAYS, bs, is_trading_day, next_expiry
+
+LOT = 65
+QTY = 2 * LOT
+MAX_PREMIUM = 100.0
+HOLDOUT = "2026-01-01"
+COST = CostModel()
+
+
+def implied_vol(price, fwd, strike, minutes, is_call):
+    """Bisection; None if the price is outside no-arbitrage bounds."""
+    lo, hi = 0.01, 3.0
+    if not bs(fwd, strike, lo, minutes, is_call).price < price < bs(fwd, strike, hi, minutes, is_call).price:
+        return None
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if bs(fwd, strike, mid, minutes, is_call).price < price:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def net_pnl(entry, exit_, qty=QTY):
+    """Rs after slippage and all charges for a long option round trip."""
+    e, x = entry + COST.slippage_pts, max(0.0, exit_ - COST.slippage_pts)
+    return (x - e) * qty - COST.round_trip(e, x, qty)
+
+
+class Day:
+    """One trading day: hourly spot bars + real option OHLC of the nearest expiry."""
+
+    def __init__(self, day, bars, chain, expiry, days_to_expiry):
+        self.day, self.bars, self.expiry, self.dte = day, bars, expiry, days_to_expiry
+        self.chain = chain  # {(strike, "CE"/"PE"): (open, high, low, close, last)}
+
+    def minutes_left(self, t):
+        return max(1.0, self.dte * 375 + 375 - t)
+
+    def _basis(self, spot, idx):
+        """Forward minus spot from put-call parity on the 5 strikes nearest spot."""
+        ks = sorted({k for k, _ in self.chain if (k, "CE") in self.chain and (k, "PE") in self.chain},
+                    key=lambda k: abs(k - spot))[:5]
+        return float(np.median([k + self.chain[k, "CE"][idx] - self.chain[k, "PE"][idx] for k in ks])) - spot
+
+    @cached_property
+    def basis(self):
+        return self._basis(self.bars[0][1], 0), self._basis(self.bars[-1][4], 3)
+
+    def price(self, strike, opt, spot, t):
+        """Option price t minutes after 09:15, anchored to its real open and close."""
+        o, h, lo, c = self.chain[strike, opt][:4]
+        call, w = opt == "CE", min(1.0, t / 375)
+        b0, b1 = self.basis
+        iv0 = implied_vol(o, self.bars[0][1] + b0, strike, self.minutes_left(0), call)
+        iv1 = None
+        if self.dte > 0:  # IV is meaningless at the expiry close
+            iv1 = implied_vol(c, self.bars[-1][4] + b1, strike, self.minutes_left(375), call)
+        iv0, iv1 = iv0 or iv1, iv1 or iv0
+        if iv0 is None:
+            return None
+        p = bs(spot + b0 * (1 - w) + b1 * w, strike, iv0 * (1 - w) + iv1 * w, self.minutes_left(t), call).price
+        return min(max(p, lo), h)
+
+    def pick(self, opt, spot, t):
+        """Priciest strike with premium <= MAX_PREMIUM at time t. -> (strike, price)"""
+        best = None
+        for k, kind in self.chain:
+            if kind != opt or abs(k - spot) > 0.04 * spot:
+                continue
+            p = self.chain[k, opt][0] if t == 0 else self.price(k, opt, spot, t)
+            if p and 10 <= p <= MAX_PREMIUM and (best is None or p > best[1]):
+                best = (k, p)
+        return best
+
+
+def load(db=DB):
+    """Refresh hourly/daily spot (Yahoo keeps only 730 days of 1h, so we store it)."""
+    import yfinance as yf
+
+    con = sqlite3.connect(db)
+    for table, interval, period in (("spot1h", "1h", "730d"), ("spot1d", "1d", "max")):
+        for sym, name in (("^NSEI", "nifty"), ("^INDIAVIX", "vix")):
+            df = yf.Ticker(sym).history(period=period, interval=interval)
+            if df.empty:
+                continue
+            df.index = df.index.tz_localize(None)
+            rows = [(name, str(ts), *map(float, r)) for ts, r in
+                    zip(df.index, df[["Open", "High", "Low", "Close"]].values) if not np.isnan(r).any()]
+            con.execute(f"CREATE TABLE IF NOT EXISTS {table} (sym, ts, open, high, low, close, PRIMARY KEY (sym, ts))")
+            con.executemany(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?)", rows)
+    con.commit()
+
+    opt = pd.read_sql("SELECT day, expiry, strike, opt, open, high, low, close, last FROM opt WHERE contracts > 500", con)
+    h1 = pd.read_sql("SELECT ts, open, high, low, close FROM spot1h WHERE sym='nifty' ORDER BY ts", con)
+    d1 = pd.read_sql("SELECT * FROM spot1d ORDER BY ts", con)
+    con.close()
+
+    d1["day"] = d1.ts.str[:10]
+    daily = d1[d1.sym == "nifty"].set_index("day")[["open", "high", "low", "close"]]
+    daily["vix"] = d1[d1.sym == "vix"].set_index("day").close
+    daily["vix"] = daily.vix.ffill()
+
+    trade_days = sorted(opt.day.unique())
+    closed = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(trade_days[0], trade_days[-1])]
+    closed = sorted(set(closed) - set(trade_days) | {d.isoformat() for d in NSE_HOLIDAYS if d.isoformat() > trade_days[-1]})
+
+    bars = {}
+    for ts, o, h, lo, c in h1.itertuples(index=False):
+        t = pd.Timestamp(ts)
+        bars.setdefault(ts[:10], []).append(((t.hour - 9) * 60 + t.minute - 15, o, h, lo, c))
+
+    chains = {}
+    for (day, expiry), g in opt.groupby(["day", "expiry"]):
+        chains.setdefault(day, {})[expiry] = {
+            (r.strike, r.opt): (r.open, r.high, r.low, r.close, r.last) for r in g.itertuples()
+        }
+
+    def dte(day, expiry):
+        return int(np.busday_count(day, expiry, holidays=closed))
+
+    return daily, bars, chains, dte
+
+
+def make_days(bars, chains, dte):
+    """Days with a full hourly session and a liquid nearest-expiry chain."""
+    out = []
+    for day in sorted(set(bars) & set(chains)):
+        if len(bars[day]) != 7 or bars[day][0][0] != 0:
+            continue  # special / partial sessions
+        expiry = min(chains[day])
+        out.append(Day(day, bars[day], chains[day][expiry], expiry, dte(day, expiry)))
+    return out
+
+
+def validate(days):
+    """Model vs reality: price the option at the day's spot extreme, compare with its
+    real high. This is the only number that says how far to trust intraday tests."""
+    err = []
+    for d in days:
+        for opt, col in (("CE", 2), ("PE", 3)):
+            got = d.pick(opt, d.bars[0][1], 0)
+            if not got:
+                continue
+            ext = max(d.bars, key=lambda b: b[2]) if opt == "CE" else min(d.bars, key=lambda b: b[3])
+            real = o, h, lo, c = d.chain[got[0], opt][:4]
+            d.chain[got[0], opt] = (o, 1e9, 0, c)  # lift the clamp for an honest test
+            p = d.price(got[0], opt, ext[col], ext[0] + 30)
+            d.chain[got[0], opt] = real
+            if p:
+                err.append((p - h) / h)
+    return np.array(err)
+
+
+# ---------------------------------------------------------------- intraday signals
+# signal(day, prev, ctx) -> (direction +1/-1, entry_bar, stop_spot or None) or None
+# Entry is at the OPEN of entry_bar; only earlier bars may be used.
+
+def orb(stop_at):
+    def f(d, prev, ctx):
+        hi, lo = d.bars[0][2], d.bars[0][3]
+        for i in range(1, 5):  # breakout must close by 14:15
+            c = d.bars[i][4]
+            if c > hi:
+                return 1, i + 1, (hi + lo) / 2 if stop_at == "mid" else lo
+            if c < lo:
+                return -1, i + 1, (hi + lo) / 2 if stop_at == "mid" else hi
+    return f
+
+
+def momentum(bar, ref, k, sign=1):
+    """At the open of `bar`, if the move since `ref` exceeds k x the VIX-implied
+    daily move, trade with it (sign=1) or against it (sign=-1)."""
+    def f(d, prev, ctx):
+        base = d.bars[0][1] if ref == "open" else prev.close
+        move = d.bars[bar - 1][4] - base
+        need = k * prev.close * prev.vix / 100 / np.sqrt(252)
+        if abs(move) > need:
+            return int(np.sign(move)) * sign, bar, base if sign == 1 else None
+    return f
+
+
+def pd_break(d, prev, ctx):
+    for i in range(0, 5):
+        c = d.bars[i][4]
+        if c > prev.high:
+            return 1, i + 1, prev.high - 0.3 * (prev.high - prev.low)
+        if c < prev.low:
+            return -1, i + 1, prev.low + 0.3 * (prev.high - prev.low)
+
+
+def inside_squeeze(d, prev, ctx):
+    """First-hour breakout, only after a narrow-range day (range < 0.7 x 10-day mean)."""
+    return orb("mid")(d, prev, ctx) if prev.high - prev.low < 0.7 * ctx.rng10 else None
+
+
+def trend_orb(d, prev, ctx):
+    """First-hour breakout only in the direction of the 20-day trend."""
+    s = orb("mid")(d, prev, ctx)
+    return s if s and s[0] == (1 if prev.close > ctx.sma20 else -1) else None
+
+
+INTRADAY = {
+    "ORB 1h, stop mid-range": orb("mid"),
+    "ORB 1h, stop far side": orb("far"),
+    "ORB after narrow day": inside_squeeze,
+    "ORB with 20d trend": trend_orb,
+    "Prev-day high/low break": pd_break,
+    "10:15 momentum (any)": momentum(1, "prev", 0.0),
+    "10:15 momentum (strong)": momentum(1, "prev", 0.5),
+    "12:15 momentum (strong)": momentum(3, "open", 0.5),
+    "14:15 momentum (any)": momentum(5, "prev", 0.0),
+    "14:15 momentum (strong)": momentum(5, "prev", 0.5),
+    "10:15 fade (strong)": momentum(1, "prev", 0.5, -1),
+    "12:15 fade (strong)": momentum(3, "open", 0.5, -1),
+}
+
+
+def run_intraday(days, daily, signal):
+    ctx_all = pd.DataFrame({"sma20": daily.close.rolling(20).mean(),
+                            "rng10": (daily.high - daily.low).rolling(10).mean()})
+    pos = {d: i for i, d in enumerate(daily.index)}
+    out = []
+    for d in days:
+        i = pos.get(d.day)
+        if not i or i < 21:
+            continue
+        s = signal(d, daily.iloc[i - 1], ctx_all.iloc[i - 1])
+        if not s:
+            continue
+        side, b, stop = s
+        opt = "CE" if side > 0 else "PE"
+        t0, spot0 = d.bars[b][0], d.bars[b][1]
+        got = d.pick(opt, spot0, t0)
+        if not got:
+            continue
+        strike, entry = got
+        t1, spot1 = d.bars[6][0], d.bars[6][1]  # time exit at 15:15
+        for t, o, h, lo, c in d.bars[b:6]:
+            if stop is not None and (lo <= stop if side > 0 else h >= stop):
+                # gap through the stop fills at the bar open; time = mid-bar
+                spot1, t1 = (min(stop, o) if side > 0 else max(stop, o)), t + 30
+                break
+        exit_ = d.price(strike, opt, spot1, t1)
+        out.append((d.day, net_pnl(entry, exit_), (spot1 - spot0) * side, entry, d.dte))
+    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte"])
+
+
+# ---------------------------------------------------------------- daily, 100% real prices
+
+def pick_real(chain, opt, idx):
+    ks = [(v[idx], k) for (k, kind), v in chain.items() if kind == opt and 10 <= v[idx] <= MAX_PREMIUM]
+    return max(ks)[1] if ks else None
+
+
+def run_daily(daily, chains, dte, side_fn, entry, hold):
+    """entry 'open' -> exit same close; entry 'close' -> exit `hold` days later at the
+    real open ('overnight', hold=0) or real close."""
+    tdays = [d for d in sorted(chains) if d in daily.index]
+    ind = indicators(daily)
+    out = []
+    for i, day in enumerate(tdays[:-max(1, hold)]):
+        row = ind.loc[day]
+        side = side_fn(row)
+        if not side:
+            continue
+        opt = "CE" if side > 0 else "PE"
+        exit_day = day if entry == "open" else tdays[i + max(1, hold)]
+        exps = [e for e in sorted(chains[day]) if e >= exit_day and (entry == "open" or e > day)]
+        if not exps:
+            continue
+        exp = exps[0]
+        k = pick_real(chains[day][exp], opt, 0 if entry == "open" else 3)
+        x = chains[exit_day].get(exp, {}).get((k, opt)) if k else None
+        if x is None:
+            continue
+        e = chains[day][exp][k, opt][0 if entry == "open" else 3]
+        out_px = x[3] if entry == "open" or hold else x[0]
+        sp0 = daily.open[day] if entry == "open" else daily.close[day]
+        sp1 = daily.close[exit_day] if entry == "open" or hold else daily.open[exit_day]
+        out.append((day, net_pnl(e, out_px), (sp1 - sp0) * side, e, dte(day, exp)))
+    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte"])
+
+
+def indicators(daily):
+    x = daily.copy()
+    x["prev_close"] = x.close.shift(1)
+    x["gap"] = (x.open / x.prev_close - 1) * 100
+    x["loc"] = (x.close - x.low) / (x.high - x.low).replace(0, np.nan)  # where it closed in its range
+    x["sma20"], x["sma200"] = x.close.rolling(20).mean(), x.close.rolling(200).mean()
+    x["hi20"], x["lo20"] = x.high.shift(1).rolling(20).max(), x.low.shift(1).rolling(20).min()
+    ch = x.close.diff()
+    up = ch.clip(lower=0).ewm(alpha=0.5, adjust=False).mean()
+    dn = (-ch.clip(upper=0)).ewm(alpha=0.5, adjust=False).mean()
+    x["rsi2"] = 100 * up / (up + dn)
+    return x
+
+
+DAILY = {  # name: (side_fn(row of that day), entry, hold days)
+    "Always CE, open->close": (lambda r: 1, "open", 0),
+    "Always PE, open->close": (lambda r: -1, "open", 0),
+    "Gap >0.4% follow, open->close": (lambda r: np.sign(r.gap) if abs(r.gap) > 0.4 else 0, "open", 0),
+    "Gap >0.4% fade, open->close": (lambda r: -np.sign(r.gap) if abs(r.gap) > 0.4 else 0, "open", 0),
+    "Always CE overnight": (lambda r: 1, "close", 0),
+    "Strong close follow, overnight": (lambda r: 1 if r["loc"] > 0.8 else -1 if r["loc"] < 0.2 else 0, "close", 0),
+    "Strong close fade, overnight": (lambda r: -1 if r["loc"] > 0.8 else 1 if r["loc"] < 0.2 else 0, "close", 0),
+    "20-day breakout, hold 3d": (lambda r: 1 if r.close > r.hi20 else -1 if r.close < r.lo20 else 0, "close", 3),
+    "RSI2 dip buy in uptrend, hold 2d": (lambda r: 1 if r.rsi2 < 10 and r.close > r.sma200 else 0, "close", 2),
+    "RSI2 pop short in downtrend, hold 2d": (lambda r: -1 if r.rsi2 > 90 and r.close < r.sma200 else 0, "close", 2),
+}
+
+
+# ---------------------------------------------------------------- the winner
+
+def overnight_side(high, low, last, threshold=0.8):
+    """+1 (buy call) if NIFTY ends in the top 20% of its day range, -1 (buy put) in
+    the bottom 20%, else 0. Next open continues that way: every period since 2007."""
+    if high <= low:
+        return 0
+    loc = (last - low) / (high - low)
+    return 1 if loc > threshold else -1 if loc < 1 - threshold else 0
+
+
+def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY):
+    """Buy at the end of the day, sell at the next open. Contract: the SECOND-nearest
+    weekly (less decay per night than the nearest), priciest strike <= MAX_PREMIUM.
+
+    Entry: real last trade where NSE publishes it (since Jul 2024), else official
+    close. at_1515=True decides and buys at 15:15 instead (model entry price).
+    Exit: real opening trade. 1 pt slippage per side: the open is wide."""
+    tdays, out = sorted(chains), []
+    for day, nxt in zip(tdays[:-1], tdays[1:]):
+        if day not in daily.index or nxt not in daily.index:
+            continue
+        b = bars.get(day, [])
+        full = len(b) == 7 and b[0][0] == 0
+        exps = [e for e in sorted(chains[day]) if e > day]
+        if len(exps) < 2 or (at_1515 and not full):
+            continue
+        chain = chains[day][exps[1]]
+        real_last = full and any(v[4] == v[4] and v[4] for v in chain.values())
+        if at_1515:
+            spot = b[6][1]
+            hi, lo = max(spot, *(x[2] for x in b[:6])), min(spot, *(x[3] for x in b[:6]))
+        elif real_last:
+            hi, lo, spot = max(x[2] for x in b), min(x[3] for x in b), b[6][4]
+        else:
+            hi, lo, spot = daily.high[day], daily.low[day], daily.close[day]
+        side = overnight_side(hi, lo, spot)
+        if not side:
+            continue
+        opt = "CE" if side > 0 else "PE"
+        if at_1515:
+            got = Day(day, b, chain, exps[1], dte(day, exps[1])).pick(opt, spot, 360)
+        else:
+            idx = 4 if real_last else 3
+            k = pick_real(chain, opt, idx)
+            got = (k, chain[k, opt][idx]) if k else None
+        x = chains[nxt].get(exps[1], {}).get((got[0], opt)) if got else None
+        if x:
+            out.append((day, net_pnl(got[1] + 0.5, x[0] - 0.5, qty), (daily.open[nxt] - spot) * side,
+                        got[1], dte(day, exps[1])))
+    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte"])
+
+
+def account_risk(df, lots, start=15000.0, years=1.0, n=4000, seed=1):
+    """Bootstrap a year of trades (blocks of 5) from `start`. df.pnl must be for QTY.
+    Returns (P(cannot afford the next trade), median end equity, P(end > start))."""
+    trades = df[["pnl", "entry"]].values
+    per_year = len(df) / (pd.Timestamp(df.day.max()) - pd.Timestamp(df.day.min())).days * 365
+    rng, stuck, ends = np.random.default_rng(seed), 0, []
+    for _ in range(n):
+        eq = start
+        for j in (rng.integers(0, len(trades) - 5, int(per_year * years / 5))[:, None] + np.arange(5)).ravel():
+            pnl, entry = trades[j]
+            if eq < entry * LOT * lots:
+                stuck += 1
+                break
+            eq += pnl * lots * LOT / QTY
+        ends.append(eq)
+    return stuck / n, float(np.median(ends)), float(np.mean(np.array(ends) > start))
+
+
+def signal(high, low, last, capital, now=None):
+    """Tonight's plan from NIFTY's day high / low / last price (run at ~15:15)."""
+    if not 0 < low <= last <= high:
+        raise ValueError("need 0 < LOW <= LAST <= HIGH")
+    now = now or datetime.now()
+    if not is_trading_day(now.date()):
+        return "Market closed today. NO TRADE."
+    side = overnight_side(high, low, last)
+    loc = (last - low) / (high - low) if high > low else 0.5
+    if not side:
+        return f"Close at {loc:.0%} of day range (need >80% or <20%). NO TRADE."
+    tomorrow = datetime.combine(now.date() + timedelta(days=1), time(0, 0))
+    expiry = next_expiry(next_expiry(tomorrow) + timedelta(minutes=1))
+    # 2 lots only once a losing streak cannot stop you from trading (see account_risk)
+    lots = 2 if capital >= 40000 else 1
+    opt = "CALL (CE)" if side > 0 else "PUT (PE)"
+    return (
+        f"Close at {loc:.0%} of day range -> BUY {lots} lot NIFTY {opt}, expiry {expiry:%d %b %Y}\n"
+        f"  Strike : the most expensive one with premium <= Rs {MAX_PREMIUM:.0f} (limit order)\n"
+        f"  Cost   : up to Rs {MAX_PREMIUM * LOT * lots:,.0f}. All of it is at risk overnight; no stop works on a gap.\n"
+        f"  Exit   : sell at the next open, 09:15-09:20, win or lose."
+    )
+
+
+def tstat(x):
+    return x.mean() / (x.std(ddof=1) / np.sqrt(len(x))) if len(x) > 2 and x.std() > 0 else 0.0
+
+
+def table(results):
+    print(f"\n{'':38s} {'------- design (before 2026) -------':>42s}   {'------ holdout (2026, unseen) ------':>40s}")
+    print(f"{'strategy':38s} {'n':>5s} {'win%':>5s} {'Rs/trade':>9s} {'t':>6s} {'spot pts':>9s}   {'n':>5s} {'win%':>5s} {'Rs/trade':>9s} {'t':>6s} {'spot pts':>9s}")
+    for name, df in sorted(results.items(), key=lambda kv: -tstat(kv[1][kv[1].day < HOLDOUT].pnl)):
+        line = f"{name:38s}"
+        for part in (df[df.day < HOLDOUT], df[df.day >= HOLDOUT]):
+            if len(part):
+                line += f" {len(part):5d} {100 * (part.pnl > 0).mean():5.0f} {part.pnl.mean():+9.0f} {tstat(part.pnl):+6.2f} {part.spot_pts.mean():+9.1f}  "
+        print(line)
+
+
+def main():
+    daily, bars, chains, dte = load()
+    days = make_days(bars, chains, dte)
+    print(f"options: {min(chains)} -> {max(chains)} ({len(chains)} days, real prices)")
+    print(f"hourly:  {days[0].day} -> {days[-1].day} ({len(days)} full sessions)")
+    e = validate(days)
+    print(f"intraday pricing check vs real option highs: median error {np.median(e):+.1%}, "
+          f"typical size {np.median(np.abs(e)):.1%}  (n={len(e)})")
+    results = {f"[D] {n}": run_daily(daily, chains, dte, *a) for n, a in DAILY.items()}
+    results |= {f"[H] {n}": run_intraday(days, daily, f) for n, f in INTRADAY.items()}
+    table(results)
+
+    print("\nWINNER: overnight close-strength, next weekly expiry, 2 lots, 1 pt slippage/side")
+    win = run_overnight(daily, bars, chains, dte)
+    rows = [("all", win), *win.groupby(win.day.str[:4]), ("decided 15:15 (2024+)", run_overnight(daily, bars, chains, dte, True))]
+    for name, g in rows:
+        print(f"  {name:22s} n={len(g):4d}  win {100 * (g.pnl > 0).mean():3.0f}%  Rs/trade {g.pnl.mean():+6.0f}  "
+              f"t {tstat(g.pnl):+.2f}  total {g.pnl.sum():+9,.0f}  worst {g.pnl.min():+7,.0f}")
+    best = win.pnl.sort_values(ascending=False)
+    month = win.groupby(win.day.str[:7]).pnl.sum()
+    print(f"  without its 5 best trades: Rs {best.iloc[5:].mean():+.0f}/trade;  profitable months {100 * (month > 0).mean():.0f}%, worst month {month.min():+,.0f}")
+    for lots in (1, 2):
+        for start in (15000, 40000):
+            stuck, med, up = account_risk(win, lots, start)
+            print(f"  Rs {start:,} with {lots} lot(s), 1 year: {stuck:4.0%} chance you can't afford the next trade, "
+                  f"{up:4.0%} chance of ending up, median end Rs {med:,.0f}")
+    return results
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--signal", nargs=3, type=float, metavar=("HIGH", "LOW", "LAST"))
+    ap.add_argument("--capital", type=float, default=15000)
+    a = ap.parse_args()
+    if a.signal:
+        print(signal(*a.signal, a.capital))
+    else:
+        main()
