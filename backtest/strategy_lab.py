@@ -41,6 +41,8 @@ QTY = 2 * LOT
 MAX_PREMIUM = 100.0
 HOLDOUT = "2026-01-01"
 COST = CostModel()
+# Best formula for the same cash in every trade (no compounding), see docs/kairos-flat-15000-backtest.pdf
+FLAT = {"threshold": 0.7, "max_premium": 110.0, "budget": 15000.0}
 
 
 def implied_vol(price, fwd, strike, minutes, is_call):
@@ -407,8 +409,13 @@ def option_path(day, strike, opt):
     return out
 
 
+def flat_qty(budget, price):
+    """Most whole lots `budget` can buy, keeping 1 pt slippage and Rs 60 of charges in hand."""
+    return LOT * int((budget - 60) // ((price + 1) * LOT))
+
+
 def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=False, capital=None,
-                  target=None, stop=None):
+                  target=None, stop=None, threshold=0.8, max_premium=MAX_PREMIUM, budget=None):
     """Buy at the end of the day, sell at the next open. Contract: the SECOND-nearest
     weekly (less decay per night than the nearest), priciest strike <= MAX_PREMIUM.
 
@@ -418,7 +425,8 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=Fa
     every_day=True trades every session (see every_day_side). With `capital`, the account
     is tracked and a cheaper strike is bought when it cannot pay for a Rs 100 one.
     target + stop (fractions of the account, needs capital): hold through the next day
-    until one is hit, else sell at that day's close."""
+    until one is hit, else sell at that day's close.
+    budget: spend up to this much on every trade, whatever happened before (see FLAT)."""
     tdays, out = sorted(chains), []
     prev_close, equity = daily.close.shift(1), capital
     for day, nxt in zip(tdays[:-1], tdays[1:]):
@@ -438,7 +446,7 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=Fa
             hi, lo, spot = max(x[2] for x in b), min(x[3] for x in b), b[6][4]
         else:
             hi, lo, spot = daily.high[day], daily.low[day], daily.close[day]
-        side = every_day_side(hi, lo, spot, prev_close[day]) if every_day else overnight_side(hi, lo, spot)
+        side = every_day_side(hi, lo, spot, prev_close[day]) if every_day else overnight_side(hi, lo, spot, threshold)
         if not side:
             continue
         opt = "CE" if side > 0 else "PE"
@@ -447,12 +455,14 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=Fa
         else:
             idx = 4 if real_last else 3
             # keep 1 pt slippage + Rs 50 charges in hand
-            cap = MAX_PREMIUM if capital is None else min(MAX_PREMIUM, (equity - 50) / qty - 1)
+            cap = max_premium if capital is None else min(max_premium, (equity - 50) / qty - 1)
             k = pick_real(chain, opt, idx, cap)
             got = (k, chain[k, opt][idx]) if k else None
         x = chains[nxt].get(exps[1], {}).get((got[0], opt)) if got else None
         if x:
             sell, why = x[0], "open"
+            if budget:
+                qty = flat_qty(budget, got[1])
             if target is not None:
                 up, down = exit_levels(got[1], equity, qty, target, stop)
                 path, nb = [], bars.get(nxt, [])
@@ -462,9 +472,9 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=Fa
             pnl = net_pnl(got[1] + 0.5, sell - 0.5, qty)
             equity = None if capital is None else equity + pnl
             out.append((day, pnl, (daily.open[nxt] - spot) * side,
-                        got[1], dte(day, exps[1]), sell, got[0], opt, exps[1], equity, nxt, why))
+                        got[1], dte(day, exps[1]), sell, got[0], opt, exps[1], equity, nxt, why, qty))
     return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte", "exit", "strike", "opt", "expiry",
-                                      "equity", "sold", "why"])
+                                      "equity", "sold", "why", "qty"])
 
 
 def six_month_table(daily, bars, chains, dte, lots, capital, every_day, target=None, stop=None):

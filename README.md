@@ -117,9 +117,24 @@ Know before trading it:
 - Before Jul 2024 the entry is NSE's official close (a 30-minute average); after that
   it is the real last trade. Deciding at 15:15 instead gives Rs +717/trade (2024+).
 
+## Best formula for a flat Rs 15,000 per trade (no compounding)
+
+```bash
+python -m backtest.daily_pdf --flat        # docs/kairos-flat-15000-backtest.pdf, every trade since 2022
+```
+
+NIFTY in the top 30% of its day range at the close: buy a call; bottom 30%: a put; middle:
+no trade. Second-nearest weekly, premium <= Rs 110, usually 2 lots, sell at the next open.
+
+2022-2026: 847 trades, 50% winners, Rs 411 per trading day (2.7% of Rs 15,000), every year
+positive. Rs 216 (1.4%) without the 5 best trades; Rs 232 (1.5%) if fills are 1 point worse.
+Only 29% of days make 3% or more, and the worst losing stretch is Rs -48,258, so keep
+Rs 30,000-60,000 behind it. Best of 900+ variations; choosing each year's formula from
+earlier years only gave about 2% a day.
+
 ## Paper trading (real quotes, pretend Rs 15,000)
 
-`paper.py` buys 1 lot at 15:20 and sells at 09:16 the next trading day, using live NSE
+`paper.py` follows the flat Rs 15,000 formula: it buys from 15:20 and sells at 09:16 the next trading day, using live NSE
 bid/ask and all charges. It cannot place a real order. Schedule it with `crontab -e`
 (computer on and awake at both times, clock in IST):
 
@@ -129,7 +144,7 @@ bid/ask and all charges. It cannot place a real order. Schedule it with `crontab
 ```
 
 Each run does only what is still due, so the extra minutes are retries.
-`python paper.py --status` shows the balance and every trade. Alerts go to the desktop,
+`python paper.py --status` shows the total and every trade. Alerts go to the desktop,
 and to Telegram if `.env` has `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 
 ## How the backtest models a trade

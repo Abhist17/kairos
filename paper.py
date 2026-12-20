@@ -1,11 +1,12 @@
 """
 Kairos — paper trading agent. Real NSE quotes, pretend money. It cannot place a real order.
 
-Same formula as docs/kairos-180-day-backtest.pdf (exit A): buy 1 lot just before the
-close, sell at the next open. Buys at the ask and sells at the bid, minus all charges.
+Formula of docs/kairos-flat-15000-backtest.pdf: if NIFTY is in the top or bottom 30% of its
+day range just before the close, spend up to Rs 15,000 on a call or put and sell at the next
+open. The same Rs 15,000 every time. Buys at the ask, sells at the bid, minus all charges.
 
     python paper.py            # do whatever is due now (cron runs this, see README)
-    python paper.py --status   # balance and every trade so far
+    python paper.py --status   # total profit and every trade so far
 """
 
 import argparse
@@ -14,13 +15,12 @@ from datetime import date, datetime, time, timedelta
 
 from dotenv import load_dotenv
 
-from backtest.strategy_lab import COST, LOT, MAX_PREMIUM, every_day_side, overnight_side, pick_real
+from backtest.strategy_lab import COST, FLAT, flat_qty, overnight_side, pick_real
 from data.collectors.nse_live import NSELiveCollector
 from data.collectors.telegram import TelegramAlert
 from data.storage.trade_tracker import TradeTracker
 
 DB = "data/storage/paper_trades.db"
-CAPITAL = 15000.0
 SELL_FROM, BUY_FROM, BUY_UNTIL = time(9, 16), time(15, 20), time(15, 30)
 LAST_TRIES = (time(9, 30), time(15, 29))  # last cron minute of each window: report a failure
 
@@ -38,8 +38,8 @@ def closed_trades(book):
     return [dict(r) for r in book.conn.execute("SELECT * FROM trades WHERE status = 'CLOSED' ORDER BY id")]
 
 
-def balance(book):
-    return CAPITAL + sum(net(t) for t in closed_trades(book))
+def profit(book):
+    return sum(net(t) for t in closed_trades(book))
 
 
 def live_quotes(nse, expiry, now):
@@ -61,26 +61,28 @@ def sell(book, nse, now, t):
     book.log_exit(t["id"], bid, "open" if now.time() <= time(9, 30) else "late")
     done = closed_trades(book)[-1]
     return (f"PAPER SOLD NIFTY {t['strike']:.0f} {t['option_type']} at Rs {bid:.2f} (bought {t['entry_price']:.2f})\n"
-            f"Result Rs {net(done):+,.0f} after charges. Balance Rs {balance(book):,.0f}")
+            f"Result Rs {net(done):+,.0f} after charges. Total so far Rs {profit(book):+,.0f}")
 
 
 def buy(book, nse, now):
     day, expiries = nse.get_day_range(), [e for e in nse.get_expiries() if e > now.date()]
     if not day or len(expiries) < 2:
         raise NotNow("NSE did not answer")
-    expiry, cash = expiries[1], balance(book)
+    expiry = expiries[1]
     quotes = live_quotes(nse, expiry, now)
-    side = every_day_side(*day)
+    side = overnight_side(*day[:3], FLAT["threshold"])
+    if not side:
+        raise NotNow("NIFTY is in the middle of its day range, the formula has no trade")
     opt = "CE" if side > 0 else "PE"
     asks = {k: (ask,) for k, (bid, ask, volume) in quotes.items() if bid > 0 and volume > 500}
-    strike = pick_real(asks, opt, 0, min(MAX_PREMIUM, (cash - 50) / LOT))
+    strike = pick_real(asks, opt, 0, FLAT["max_premium"])
     if strike is None:
-        raise NotNow(f"no {opt} to buy between Rs 10 and Rs {MAX_PREMIUM:.0f} with Rs {cash:,.0f}")
+        raise NotNow(f"no {opt} to buy between Rs 10 and Rs {FLAT['max_premium']:.0f}")
     ask = asks[strike, opt][0]
-    book.log_entry("NIFTY", strike, opt, ask, 0, 0, notes=expiry.isoformat(), quantity=LOT)
-    kind = "Strong close" if overnight_side(*day[:3]) else "Weak day (no tested edge)"
-    return (f"PAPER BOUGHT 1 lot NIFTY {strike:.0f} {opt}, expiry {expiry:%d %b}, at Rs {ask:.2f}\n"
-            f"{kind}. Cost Rs {ask * LOT:,.0f} of Rs {cash:,.0f}. Sells at the next open.")
+    qty = flat_qty(FLAT["budget"], ask)
+    book.log_entry("NIFTY", strike, opt, ask, 0, 0, notes=expiry.isoformat(), quantity=qty)
+    return (f"PAPER BOUGHT {qty} qty NIFTY {strike:.0f} {opt}, expiry {expiry:%d %b}, at Rs {ask:.2f}\n"
+            f"Cost Rs {ask * qty:,.0f}. Sells at the next open.")
 
 
 def step(book, nse, now):
@@ -97,15 +99,16 @@ def step(book, nse, now):
 
 
 def status(book):
-    print(f"{'bought':10s}  {'option':9s} {'expiry':10s} {'buy':>7s} {'sell':>7s} {'P&L Rs':>8s} {'balance':>9s}")
-    cash = CAPITAL
+    print(f"{'bought':10s}  {'option':9s} {'expiry':10s} {'buy':>7s} {'sell':>7s} {'P&L Rs':>8s} {'total':>9s}")
+    total = 0.0
     for t in closed_trades(book):
-        cash += net(t)
+        total += net(t)
         print(f"{t['entry_time'][:10]}  {t['strike']:.0f} {t['option_type']}  {t['notes']} {t['entry_price']:7.2f} "
-              f"{t['exit_price']:7.2f} {net(t):+8,.0f} {cash:9,.0f}  {t['exit_reason']}")
+              f"{t['exit_price']:7.2f} {net(t):+8,.0f} {total:+9,.0f}  {t['exit_reason']}")
     for t in book.get_open_trades():
         print(f"{t['entry_time'][:10]}  {t['strike']:.0f} {t['option_type']}  {t['notes']} {t['entry_price']:7.2f}    open")
-    print(f"Started Rs {CAPITAL:,.0f}, now Rs {cash:,.0f} ({cash - CAPITAL:+,.0f})")
+    days = len(closed_trades(book))
+    print(f"{days} finished trades with Rs {FLAT['budget']:,.0f} each, total Rs {total:+,.0f}")
 
 
 def tell(text):

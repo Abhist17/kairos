@@ -2,9 +2,11 @@
 Kairos — PDF of every trade in two 180-day backtests (Rs 15,000, 1 lot, a trade every day).
 
     python -m backtest.daily_pdf                # writes docs/kairos-180-day-backtest.pdf
+    python -m backtest.daily_pdf --flat         # writes docs/kairos-flat-15000-backtest.pdf
 
 Two exits on identical entries: sell at the next open, and +8% / -3% of the account.
 Both windows are always printed: 1 Jan 2026, and the latest 180 days in the data.
+--flat: the same Rs 15,000 in every trade since 2022 (strategy_lab.FLAT), no compounding.
 """
 
 import sys
@@ -19,7 +21,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from backtest.strategy_lab import LOT, load, run_overnight
+from backtest.strategy_lab import FLAT, LOT, load, run_overnight
 
 CAPITAL, DAYS = 15000.0, 180
 RULES = {"A": ("Sell at next open", None, None), "B": ("+8% target, 3% stop", 0.08, 0.03)}
@@ -95,6 +97,105 @@ def ledger(df, sessions, start):
                      f"{r.pnl:+,.0f}", f"{100 * r.pnl / (r.equity - r.pnl):+.1f}%", f"{r.equity:,.0f}"])
     return grid(rows, [.6, .95, .95, 1.25, .95, .95, .95, 1.15, 1.2, 1, 1.35], left=5, size=7.5, pad=1.6,
                 extra=[("ALIGN", (7, 0), (7, -1), "LEFT")])
+
+
+def save(out, title, story, newest):
+    def footer(c, doc):
+        c.setFont("Helvetica", 7.5)
+        c.setFillColor(GREY)
+        c.drawString(15 * mm, 9 * mm, f"Kairos backtest. Data: NSE F&O bhavcopy to {nice(newest)}. Past results, not advice.")
+        c.drawRightString(A4[0] - 15 * mm, 9 * mm, f"Page {doc.page}")
+
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    SimpleDocTemplate(str(out), pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=13 * mm, bottomMargin=16 * mm,
+                      title=title, author="Kairos").build(story, onFirstPage=footer, onLaterPages=footer)
+
+
+def profit_chart(total):
+    """Running profit, one line."""
+    w, h, x0, y0, right = WIDTH, 165, 46, 18, 62
+    d, n = Drawing(w, h), len(total)
+    top = 100000 * np.ceil(total.max() / 100000)
+    X = lambda i: x0 + (w - x0 - right) * i / n  # noqa: E731
+    Y = lambda v: y0 + (h - y0 - 8) * v / top  # noqa: E731
+    for v in np.arange(0, top + 1, 100000):
+        d.add(Line(x0, Y(v), w - right, Y(v), strokeColor=RULE, strokeWidth=0.5))
+        d.add(String(x0 - 4, Y(v) - 3, f"{v:,.0f}", fontSize=7, fillColor=GREY, textAnchor="end"))
+    years = total.index.str[:4]
+    for y in sorted(set(years)):
+        d.add(String(X(int(np.argmax(years == y))), 5, y, fontSize=7, fillColor=GREY))
+    pts = [X(0), Y(0)]
+    for i, v in enumerate(total, 1):
+        pts += [X(i), Y(v)]
+    d.add(PolyLine(pts, strokeColor=SERIES["A"], strokeWidth=1.6, strokeLineJoin=1, strokeLineCap=1))
+    d.add(Circle(pts[-2], pts[-1], 3.2, fillColor=SERIES["A"], strokeColor=colors.white, strokeWidth=1.2))
+    d.add(String(pts[-2] + 8, pts[-1] - 3, f"Rs {total.iloc[-1]:,.0f}", fontSize=8, fillColor=INK))
+    return d
+
+
+def build_flat(out):
+    daily, bars, chains, dte = load()
+    cash, newest = FLAT["budget"], max(chains)
+    df = run_overnight(daily, bars, chains, dte, **FLAT)
+    sessions = sorted(chains)[:-1]
+    day = df.set_index("day").pnl.reindex(sessions).fillna(0.0)  # days without a trade earn 0
+    total = day.cumsum()
+    pct = lambda rs: f"{100 * rs / cash:+.1f}%"  # noqa: E731
+    best5 = day.sum() - df.pnl.nlargest(5).sum()
+    half = 123  # trading days in 180 calendar days
+    six = day.rolling(half).sum().dropna()
+    dips = np.array([min(0.0, day.values[i:i + half].cumsum().min()) for i in range(len(day) - half + 1)])
+    fall = (total.cummax().clip(lower=0) - total).max()
+
+    rows = [["Year", "Trading days", "Trades", "Won", "Profit Rs", "Average per day Rs", "% of Rs 15,000 per day"]]
+    for y, g in [*day.groupby(day.index.str[:4]), ("All", day)]:
+        t = df if y == "All" else df[df.day.str[:4] == y]
+        rows.append([y, len(g), len(t), f"{100 * (t.pnl > 0).mean():.0f}%", f"{g.sum():+,.0f}", f"{g.mean():+,.0f}", pct(g.mean())])
+    story = [Paragraph("Rs 15,000 in every trade: backtest since 2022", H1),
+             Paragraph("The same Rs 15,000 is used each time. Profits are set aside and losses are topped up. "
+                       "Real NSE option prices, after brokerage, taxes and slippage.", BODY),
+             grid(rows, [.7, 1.2, .8, .7, 1.2, 1.5, 1.8], extra=[("FONT", (0, -1), (-1, -1), "Helvetica-Bold", 8.5)]),
+             Paragraph("Total profit (Rs)", H2), profit_chart(total),
+             Paragraph("The formula", H2)]
+    story += [Paragraph(t, BODY) for t in (
+        f"<b>Just before 15:30:</b> NIFTY in the top 30% of its day range: buy a call. Bottom 30%: buy a put. "
+        f"In the middle 40%: no trade ({len(sessions) - len(df)} of {len(sessions)} days).",
+        f"<b>Option:</b> second-nearest weekly expiry, the most expensive strike costing Rs {FLAT['max_premium']:.0f} or less, "
+        "as many lots as Rs 15,000 buys (almost always 2).",
+        "<b>Exit:</b> sell at the next open, win or lose.")]
+    w, lo = df.pnl[df.pnl > 0], df.pnl[df.pnl <= 0]
+    facts = [["What to expect", ""],
+             ["Average per trading day", f"Rs {day.mean():,.0f} ({pct(day.mean())})"],
+             ["Same, without the 5 best trades in 5 years", f"Rs {best5 / len(day):,.0f} ({pct(best5 / len(day))})"],
+             ["Same, if each order fills 1 point worse", f"Rs {(day.sum() - 2 * df.qty.sum()) / len(day):,.0f} "
+                                                        f"({pct((day.sum() - 2 * df.qty.sum()) / len(day))})"],
+             ["Days that made 3% or more", f"{100 * (day >= .03 * cash).mean():.0f}% of trading days"],
+             ["Average win / average loss", f"Rs {w.mean():+,.0f} / Rs {lo.mean():+,.0f}"],
+             ["Best / worst trade", f"Rs {w.max():+,.0f} / Rs {lo.min():+,.0f}"],
+             ["Worst losing stretch", f"Rs {-fall:,.0f}"],
+             ["Months in profit", f"{100 * (day.groupby(day.index.str[:7]).sum() > 0).mean():.0f}%"],
+             ["Any 180 days: in profit", f"{100 * (six > 0).mean():.0f}% of start dates"],
+             ["Any 180 days: averaged 3% a day or more", f"{100 * (six / half >= .03 * cash).mean():.0f}% of start dates"],
+             ["Any 180 days: middle result (worst, best)", f"Rs {six.median():+,.0f} ({six.min():+,.0f}, {six.max():+,.0f})"],
+             ["Cash needed to never miss a trade in 180 days", f"Rs 30,000: {100 * (dips >= -15000).mean():.0f}% of start dates; "
+                                                           f"Rs 60,000: {100 * (dips >= -45000).mean():.0f}%"]]
+    story += [Spacer(1, 6), KeepTogether([grid(facts, [1.5, 1.6], size=8.5, pad=2.6)]), Spacer(1, 8), Paragraph("Limits of this test", H2)]
+    story += [Paragraph(t, BODY) for t in (
+        "3% is an average over all days, made mostly by a few large overnight moves. It is not a daily income.",
+        "This is the best of more than 900 variations tested on this same data, so expect less from live trading. Choosing the "
+        "formula each year from earlier years only, without looking ahead, averaged about 2% a day over 2023-2026.",
+        "The whole price of the option can be lost in one night. No stop works while the market is closed.",
+        "Opening prices are the first trade of the day. After a large gap a real sale can be far from it.")]
+    led = [["Bought", "Sold", "Option", "Expiry", "Qty", "Buy", "Sell", "P&L Rs", "% of 15,000", "Total profit Rs"]]
+    for r, tot in zip(df.itertuples(), df.pnl.cumsum()):
+        led.append([nice(r.day), nice(r.sold), f"{r.strike:.0f} {r.opt}", nice(r.expiry), r.qty, f"{r.entry:.2f}", f"{r.exit:.2f}",
+                    f"{r.pnl:+,.0f}", pct(r.pnl), f"{tot:,.0f}"])
+    story += [Paragraph("Every trade", H2),
+              grid(led, [1.25, 1.25, 1.05, 1.25, .5, .8, .8, 1, 1.1, 1.3], left=4, size=7.5, pad=1.6)]
+    save(out, "Rs 15,000 in every trade: backtest since 2022", story, newest)
+    for r in rows + facts:
+        print(*r, sep="  ")
+    print("saved", out)
 
 
 def build(out):
@@ -203,15 +304,7 @@ def build(out):
                 "Day = calendar day since the start. Sold at: open = next open; target / stop = level hit during the day; gap up / gap down = "
                 "the open was already past the level; close = neither hit. P&amp;L is after all charges and slippage.", NOTE)]
 
-    def footer(c, doc):
-        c.setFont("Helvetica", 7.5)
-        c.setFillColor(GREY)
-        c.drawString(15 * mm, 9 * mm, f"Kairos backtest. Data: NSE F&O bhavcopy to {nice(newest)}. Past results, not advice.")
-        c.drawRightString(A4[0] - 15 * mm, 9 * mm, f"Page {doc.page}")
-
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
-    SimpleDocTemplate(str(out), pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=13 * mm, bottomMargin=16 * mm,
-                      title="180-day NIFTY option backtest", author="Kairos").build(story, onFirstPage=footer, onLaterPages=footer)
+    save(out, "180-day NIFTY option backtest", story, newest)
     for s in windows:
         for k, r in runs[s].items():
             assert abs(CAPITAL + r.pnl.sum() - r.equity.iloc[-1]) < 0.01
@@ -220,4 +313,7 @@ def build(out):
 
 
 if __name__ == "__main__":
-    build(sys.argv[1] if len(sys.argv) > 1 else "docs/kairos-180-day-backtest.pdf")
+    if "--flat" in sys.argv:
+        build_flat("docs/kairos-flat-15000-backtest.pdf")
+    else:
+        build("docs/kairos-180-day-backtest.pdf")

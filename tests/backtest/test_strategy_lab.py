@@ -95,3 +95,9 @@ def test_run_overnight_with_target():
 def test_six_month_table_passes_target_and_stop(capsys):
     lab.six_month_table(*_world(next_open=82), 1, 15000, True, 0.08, 0.03)
     assert "+1,197" in capsys.readouterr().out
+
+
+def test_flat_budget_uses_the_same_cash_every_time():
+    assert lab.flat_qty(15000, 110) == 130 and lab.flat_qty(15000, 60) == 195 and lab.flat_qty(15000, 300) == 0
+    r = lab.run_overnight(*_world(next_open=95), **lab.FLAT)
+    assert r.qty[0] == 130 and r.pnl[0] == pytest.approx(lab.net_pnl(80.5, 94.5, 130))
