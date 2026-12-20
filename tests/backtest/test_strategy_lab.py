@@ -42,16 +42,27 @@ def test_overnight_uses_second_expiry_premium_cap_and_next_open():
 
 def test_signal_plan():
     fri = datetime(2026, 12, 18, 15, 15)
-    call = lab.signal(25800, 25600, 25790, 15000, fri)
+    call = lab.signal(25800, 25600, 25790, 15000, now=fri)
     assert "BUY 1 lot NIFTY CALL" in call and "29 Dec 2026" in call  # 2nd weekly, not 22 Dec
-    assert "BUY 2 lot NIFTY PUT" in lab.signal(25800, 25600, 25610, 50000, fri)
-    assert "NO TRADE" in lab.signal(25800, 25600, 25700, 15000, fri)
-    assert "closed" in lab.signal(25800, 25600, 25790, 15000, datetime(2026, 12, 19, 15, 15))
+    assert "BUY 2 lot NIFTY PUT" in lab.signal(25800, 25600, 25610, 50000, now=fri)
+    assert "NO TRADE" in lab.signal(25800, 25600, 25700, 15000, now=fri)
+    assert "closed" in lab.signal(25800, 25600, 25790, 15000, now=datetime(2026, 12, 19, 15, 15))
+    assert "WEAK DAY" in lab.signal(25800, 25600, 25700, 15000, 25650, now=fri)
     with pytest.raises(ValueError):
-        lab.signal(25600, 25800, 25700, 15000, fri)
+        lab.signal(25600, 25800, 25700, 15000, now=fri)
 
 
-def test_account_path_skips_unaffordable_trades():
-    df = pd.DataFrame({"entry": [100.0, 100.0, 50.0], "pnl": [-4000.0, 9999.0, 1000.0]})
-    path = lab.account_path(df, 1, 10000)  # 6000 left < 6500 needed, then 3250 is fine
-    assert path[0] == 6000 and pd.isna(path[1]) and path[2] == 7000
+def test_every_day_side_always_trades():
+    assert lab.every_day_side(100, 0, 90, 95) == 1  # strong close wins over a down day
+    assert lab.every_day_side(100, 0, 50, 45) == 1 and lab.every_day_side(100, 0, 50, 55) == -1
+
+
+def test_small_account_buys_a_cheaper_strike_or_stops():
+    daily, bars, chains, dte = _world(next_open=95)
+    chains["2023-01-02"]["2023-01-12"][110.0, "CE"] = (30, 40, 20, 30, None)
+    chains["2023-01-03"]["2023-01-12"][110.0, "CE"] = (35, 40, 20, 30, None)
+    rich = lab.run_overnight(daily, bars, chains, dte, qty=65, capital=15000)
+    poor = lab.run_overnight(daily, bars, chains, dte, qty=65, capital=3000)
+    assert rich.entry[0] == 80 and poor.entry[0] == 30
+    assert poor.equity[0] == pytest.approx(3000 + poor.pnl[0])
+    assert lab.run_overnight(daily, bars, chains, dte, qty=65, capital=500).empty

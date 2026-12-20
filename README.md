@@ -85,6 +85,19 @@ next open, always.
 50% winners, Rs +658/trade (t = 2.45), every year positive, 63% of months positive,
 worst night Rs -9,229, worst month Rs -17,538. Without the 5 best trades: Rs +234/trade.
 
+### One trade every day, result after 180 days
+
+```bash
+python -m backtest.strategy_lab --from 2026-01-01 --days 180 --every-day
+python -m backtest.strategy_lab --signal HIGH LOW LAST PREVCLOSE   # always gives a trade
+```
+
+Days without a strong close follow the day's direction instead. Rs 15,000, 1 lot,
+restarted every January and July since 2022 (10 starts, the last still running):
+every day ends up 7 times and loses almost everything 3 times; strong closes only
+ends up 9 times and loses almost everything once. The extra weak-day trades average
+Rs +45 (t = 0.7): no proven edge. With 2 lots, 4 of 10 starts are wiped out.
+
 Know before trading it:
 
 - 2026 (1 lot) is Rs +51,385, but one trade (2 Feb, Rs +51,655) is all of it. The six
