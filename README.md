@@ -73,6 +73,7 @@ uvicorn api.main:app --reload --port 8000
 ```bash
 python -m data.collectors.nse_bhavcopy                 # once: real NIFTY option prices since 2022
 python -m backtest.strategy_lab                        # 22 strategies + the winner
+python -m backtest.strategy_lab --from 2026-01-01 --lots 1 --capital 15000   # every trade in a period (--to optional)
 python -m backtest.strategy_lab --signal HIGH LOW LAST --capital 15000   # daily, ~15:15
 ```
 
@@ -86,6 +87,8 @@ worst night Rs -9,229, worst month Rs -17,538. Without the 5 best trades: Rs +23
 
 Know before trading it:
 
+- 2026 (1 lot) is Rs +51,385, but one trade (2 Feb, Rs +51,655) is all of it. The six
+  months from 20 Jun to 18 Dec 2026 LOST money.
 - It is not daily income: about half of days have no trade and half of trades lose.
 - Position size decides survival. Rs 15,000 with 2 lots: 70% chance of being unable
   to afford the next trade within a year; with 1 lot, 20%.

@@ -15,6 +15,7 @@ Rules fixed before looking at results: design = before 2026, holdout = 2026.
 Usage:
     python -m data.collectors.nse_bhavcopy      # once: real option prices
     python -m backtest.strategy_lab                                  # full backtest
+    python -m backtest.strategy_lab --from 2026-01-01 --lots 1       # every trade in a period
     python -m backtest.strategy_lab --signal HIGH LOW LAST           # at ~15:15 daily
 
 Winner: "overnight close-strength" (see overnight_side / run_overnight).
@@ -22,14 +23,14 @@ Winner: "overnight close-strength" (see overnight_side / run_overnight).
 
 import argparse
 import sqlite3
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import cached_property
 
 import numpy as np
 import pandas as pd
 
 from backtest.execution import CostModel
-from data.collectors.nse_bhavcopy import DB
+from data.collectors.nse_bhavcopy import DB, update
 from engine.options.greeks import NSE_HOLIDAYS, bs, is_trading_day, next_expiry
 
 LOT = 65
@@ -391,8 +392,58 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY):
         x = chains[nxt].get(exps[1], {}).get((got[0], opt)) if got else None
         if x:
             out.append((day, net_pnl(got[1] + 0.5, x[0] - 0.5, qty), (daily.open[nxt] - spot) * side,
-                        got[1], dte(day, exps[1])))
-    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte"])
+                        got[1], dte(day, exps[1]), x[0], got[0], opt, exps[1]))
+    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte", "exit", "strike", "opt", "expiry"])
+
+
+def account_path(df, lots, capital):
+    """Equity after each trade; a trade the account cannot pay for is skipped (NaN)."""
+    path = []
+    for r in df.itertuples():
+        ok = capital >= r.entry * LOT * lots
+        capital += r.pnl if ok else 0
+        path.append(capital if ok else np.nan)
+    return path
+
+
+def report(start, end, lots, capital):
+    """Trade-by-trade backtest of the winner between two dates (inclusive)."""
+    con = sqlite3.connect(DB)
+    have = con.execute("SELECT name FROM sqlite_master WHERE name='opt'").fetchone()
+    newest = have and con.execute("SELECT max(day) FROM opt").fetchone()[0]
+    con.close()
+    print("Updating real option prices from NSE ...")
+    update(date.fromisoformat(newest or "2022-01-01"), date.today())
+    daily, bars, chains, dte = load()
+    df = run_overnight(daily, bars, chains, dte, qty=lots * LOT)
+    df = df[(df.day >= start) & (df.day <= end)].reset_index(drop=True)
+    sessions = sum(start <= d <= end for d in chains)
+    if df.empty:
+        print(f"No trades between {start} and {end} (data covers {min(chains)} to {max(chains)}).")
+        return
+    df["equity"] = account_path(df, lots, capital)
+
+    print(f"\n{'bought':10s}  {'option':14s} {'expiry':10s} {'buy':>7s} {'sell':>7s} {'P&L Rs':>9s} {'account':>10s}")
+    for r in df.itertuples():
+        acct = "SKIPPED: not enough money" if np.isnan(r.equity) else f"{r.equity:10,.0f}"
+        print(f"{r.day}  {r.strike:6.0f} {r.opt:7s} {r.expiry} {r.entry:7.2f} {r.exit:7.2f} {r.pnl:+9,.0f} {acct}")
+
+    t = df[df.equity.notna()]
+    print(f"\n{start} to {min(end, max(chains))}: {sessions} trading days, {len(df)} signals, "
+          f"{len(t)} traded, {len(df) - len(t)} skipped (not enough money)")
+    if t.empty:
+        return
+    print("\nmonth     trades  win%    P&L Rs")
+    for m, g in t.groupby(t.day.str[:7]):
+        print(f"{m}   {len(g):5d}  {100 * (g.pnl > 0).mean():3.0f}%  {g.pnl.sum():+9,.0f}")
+    eq = np.r_[capital, t.equity]
+    best = t.pnl.sort_values(ascending=False)
+    print(f"\nLots            {lots} ({lots * LOT} qty), after all charges and 1 pt slippage per side")
+    print(f"Account         Rs {capital:,.0f} -> Rs {eq[-1]:,.0f}  ({eq[-1] - capital:+,.0f})")
+    print(f"Win rate        {100 * (t.pnl > 0).mean():.0f}%   average win {t.pnl[t.pnl > 0].mean():+,.0f}   average loss {t.pnl[t.pnl <= 0].mean():+,.0f}")
+    print(f"Average trade   Rs {t.pnl.mean():+,.0f}   best {best.iloc[0]:+,.0f}   worst {best.iloc[-1]:+,.0f}")
+    print(f"Lowest account  Rs {eq.min():,.0f}   biggest fall from a peak Rs {(np.maximum.accumulate(eq) - eq).max():,.0f}")
+    print(f"Without the 3 best trades the total is Rs {best.iloc[3:].sum():+,.0f}")
 
 
 def account_risk(df, lots, start=15000.0, years=1.0, n=4000, seed=1):
@@ -485,8 +536,13 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--signal", nargs=3, type=float, metavar=("HIGH", "LOW", "LAST"))
     ap.add_argument("--capital", type=float, default=15000)
+    ap.add_argument("--from", dest="start", type=date.fromisoformat, metavar="YYYY-MM-DD")
+    ap.add_argument("--to", dest="end", type=date.fromisoformat, default=date.today(), metavar="YYYY-MM-DD")
+    ap.add_argument("--lots", type=int, default=1, choices=range(1, 21), metavar="N")
     a = ap.parse_args()
     if a.signal:
         print(signal(*a.signal, a.capital))
+    elif a.start:
+        report(a.start.isoformat(), a.end.isoformat(), a.lots, a.capital)
     else:
         main()

@@ -49,3 +49,9 @@ def test_signal_plan():
     assert "closed" in lab.signal(25800, 25600, 25790, 15000, datetime(2026, 12, 19, 15, 15))
     with pytest.raises(ValueError):
         lab.signal(25600, 25800, 25700, 15000, fri)
+
+
+def test_account_path_skips_unaffordable_trades():
+    df = pd.DataFrame({"entry": [100.0, 100.0, 50.0], "pnl": [-4000.0, 9999.0, 1000.0]})
+    path = lab.account_path(df, 1, 10000)  # 6000 left < 6500 needed, then 3250 is fine
+    assert path[0] == 6000 and pd.isna(path[1]) and path[2] == 7000
