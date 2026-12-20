@@ -17,6 +17,7 @@ Usage:
     python -m backtest.strategy_lab                                  # full backtest
     python -m backtest.strategy_lab --from 2026-01-01 --lots 1       # every trade in a period
     python -m backtest.strategy_lab --from 2026-01-01 --days 180 --every-day
+    python -m backtest.strategy_lab --from 2026-01-01 --days 180 --every-day --target 8 --stop 3
     python -m backtest.strategy_lab --signal HIGH LOW LAST           # at ~15:15 daily
     python -m backtest.strategy_lab --signal HIGH LOW LAST PREVCLOSE # always gives a trade
 
@@ -32,7 +33,7 @@ import numpy as np
 import pandas as pd
 
 from backtest.execution import CostModel
-from data.collectors.nse_bhavcopy import DB, update
+from data.collectors.nse_bhavcopy import DB, fetch_spot, update
 from engine.options.greeks import NSE_HOLIDAYS, bs, is_trading_day, next_expiry
 
 LOT = 65
@@ -124,6 +125,12 @@ def load(db=DB):
                     zip(df.index, df[["Open", "High", "Low", "Close"]].values) if not np.isnan(r).any()]
             con.execute(f"CREATE TABLE IF NOT EXISTS {table} (sym, ts, open, high, low, close, PRIMARY KEY (sym, ts))")
             con.executemany(f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?)", rows)
+    # Yahoo misses special weekend sessions (Budget Sunday, Diwali): take them from NSE
+    for (day,) in con.execute("SELECT DISTINCT day FROM opt WHERE day NOT IN "
+                              "(SELECT substr(ts, 1, 10) FROM spot1d WHERE sym='nifty')").fetchall():
+        ohlc = fetch_spot(date.fromisoformat(day))
+        if ohlc:
+            con.execute("INSERT INTO spot1d VALUES ('nifty',?,?,?,?,?)", (f"{day} 00:00:00", *ohlc))
     con.commit()
 
     opt = pd.read_sql("SELECT day, expiry, strike, opt, open, high, low, close, last FROM opt WHERE contracts > 500", con)
@@ -362,7 +369,46 @@ def every_day_side(high, low, last, prev_close):
     return overnight_side(high, low, last) or (1 if last >= prev_close else -1)
 
 
-def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=False, capital=None):
+def exit_levels(entry, equity, qty, target, stop):
+    """Option prices that gain `target` / lose `stop` (fractions of the account) AFTER costs."""
+    cost = -net_pnl(entry + 0.5, entry - 0.5, qty)
+    return entry + (target * equity + cost) / qty, entry - max(0.0, stop * equity - cost) / qty
+
+
+def exit_fill(ohlc, up, down, path=()):
+    """Sell with a limit at `up` and a stop-loss at `down`. -> (price, reason)
+    An open beyond a level fills at the open: no stop works on an overnight gap.
+    path = hourly (low, high) of the option, used only when the day touched both
+    levels; if that cannot settle the order, the stop is counted."""
+    o, h, lo, c = ohlc[:4]
+    if o >= up:
+        return o, "gap up"
+    if o <= down:
+        return o, "gap down"
+    if h >= up and lo <= down:
+        for low, high in path:
+            if low <= down:
+                break
+            if high >= up:
+                return up, "target"
+        return down, "stop"
+    return (up, "target") if h >= up else (down, "stop") if lo <= down else (c, "close")
+
+
+def option_path(day, strike, opt):
+    """Modelled hourly (low, high) of an option on a Day with real hourly NIFTY bars."""
+    out = []
+    for t, _, hi, lo, _ in day.bars:
+        a, b = (lo, hi) if opt == "CE" else (hi, lo)
+        low, high = day.price(strike, opt, a, t + 30), day.price(strike, opt, b, t + 30)
+        if low is None or high is None:
+            return []
+        out.append((low, high))
+    return out
+
+
+def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=False, capital=None,
+                  target=None, stop=None):
     """Buy at the end of the day, sell at the next open. Contract: the SECOND-nearest
     weekly (less decay per night than the nearest), priciest strike <= MAX_PREMIUM.
 
@@ -370,7 +416,9 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=Fa
     close. at_1515=True decides and buys at 15:15 instead (model entry price).
     Exit: real opening trade. 1 pt slippage per side: the open is wide.
     every_day=True trades every session (see every_day_side). With `capital`, the account
-    is tracked and a cheaper strike is bought when it cannot pay for a Rs 100 one."""
+    is tracked and a cheaper strike is bought when it cannot pay for a Rs 100 one.
+    target + stop (fractions of the account, needs capital): hold through the next day
+    until one is hit, else sell at that day's close."""
     tdays, out = sorted(chains), []
     prev_close, equity = daily.close.shift(1), capital
     for day, nxt in zip(tdays[:-1], tdays[1:]):
@@ -404,27 +452,36 @@ def run_overnight(daily, bars, chains, dte, at_1515=False, qty=QTY, every_day=Fa
             got = (k, chain[k, opt][idx]) if k else None
         x = chains[nxt].get(exps[1], {}).get((got[0], opt)) if got else None
         if x:
-            pnl = net_pnl(got[1] + 0.5, x[0] - 0.5, qty)
+            sell, why = x[0], "open"
+            if target is not None:
+                up, down = exit_levels(got[1], equity, qty, target, stop)
+                path, nb = [], bars.get(nxt, [])
+                if x[1] >= up and x[2] <= down and len(nb) == 7 and nb[0][0] == 0:
+                    path = option_path(Day(nxt, nb, chains[nxt][exps[1]], exps[1], dte(nxt, exps[1])), got[0], opt)
+                sell, why = exit_fill(x, up, down, path)
+            pnl = net_pnl(got[1] + 0.5, sell - 0.5, qty)
             equity = None if capital is None else equity + pnl
             out.append((day, pnl, (daily.open[nxt] - spot) * side,
-                        got[1], dte(day, exps[1]), x[0], got[0], opt, exps[1], equity))
-    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte", "exit", "strike", "opt", "expiry", "equity"])
+                        got[1], dte(day, exps[1]), sell, got[0], opt, exps[1], equity, nxt, why))
+    return pd.DataFrame(out, columns=["day", "pnl", "spot_pts", "entry", "dte", "exit", "strike", "opt", "expiry",
+                                      "equity", "sold", "why"])
 
 
-def six_month_table(daily, bars, chains, dte, lots, capital, every_day):
+def six_month_table(daily, bars, chains, dte, lots, capital, every_day, target=None, stop=None):
     """Same account, restarted every January and July and run for 180 days."""
     print(f"\nRs {capital:,.0f}, {lots} lot(s), {'a trade EVERY day' if every_day else 'strong closes only'}, 180 days from each start:")
     print("start       trades     final Rs   profit Rs  lowest Rs")
     for start in pd.date_range(min(chains)[:7] + "-01", max(chains), freq="6MS"):
-        stop = str((start + pd.Timedelta(days=180)).date())
-        part = {d: c for d, c in chains.items() if str(start.date()) <= d <= stop}
-        eq = np.r_[capital, run_overnight(daily, bars, part, dte, qty=lots * LOT, every_day=every_day, capital=capital).equity]
-        note = "  (still running)" if stop > max(chains) else ""
+        until = str((start + pd.Timedelta(days=180)).date())
+        part = {d: c for d, c in chains.items() if str(start.date()) <= d <= until}
+        eq = np.r_[capital, run_overnight(daily, bars, part, dte, qty=lots * LOT, every_day=every_day, capital=capital,
+                                           target=target, stop=stop).equity]
+        note = "  (still running)" if until > max(chains) else ""
         print(f"{start.date()}  {len(eq) - 1:5d}  {eq[-1]:11,.0f} {eq[-1] - capital:+11,.0f} {eq.min():10,.0f}{note}")
 
 
-def report(start, end, lots, capital, every_day=False):
-    """Trade-by-trade backtest of the winner between two dates (inclusive)."""
+def report(start, end, lots, capital, every_day=False, target=None, stop=None):
+    """Trade-by-trade backtest between two dates; the last sale is on or before `end`."""
     con = sqlite3.connect(DB)
     have = con.execute("SELECT name FROM sqlite_master WHERE name='opt'").fetchone()
     newest = have and con.execute("SELECT max(day) FROM opt").fetchone()[0]
@@ -432,17 +489,16 @@ def report(start, end, lots, capital, every_day=False):
     print("Updating real option prices from NSE ...")
     update(date.fromisoformat(newest or "2022-01-01"), date.today())
     daily, bars, chains, dte = load()
-    later = {d: c for d, c in chains.items() if d >= start}
-    df = run_overnight(daily, bars, later, dte, qty=lots * LOT, every_day=every_day, capital=capital)
-    df = df[df.day <= end].reset_index(drop=True)
-    sessions = sum(start <= d <= end for d in chains)
+    part = {d: c for d, c in chains.items() if start <= d <= end}
+    df = run_overnight(daily, bars, part, dte, qty=lots * LOT, every_day=every_day, capital=capital, target=target, stop=stop)
+    sessions = len(part)
     if df.empty:
         print(f"No trades between {start} and {end} (data covers {min(chains)} to {max(chains)}).")
         return
 
-    print(f"\n{'bought':10s}  {'option':14s} {'expiry':10s} {'buy':>7s} {'sell':>7s} {'P&L Rs':>9s} {'account':>10s}")
+    print(f"\n{'bought':10s}  {'option':14s} {'expiry':10s} {'buy':>7s} {'sell':>7s} {'P&L Rs':>9s} {'account':>10s}  sold at")
     for r in df.itertuples():
-        print(f"{r.day}  {r.strike:6.0f} {r.opt:7s} {r.expiry} {r.entry:7.2f} {r.exit:7.2f} {r.pnl:+9,.0f} {r.equity:10,.0f}")
+        print(f"{r.day}  {r.strike:6.0f} {r.opt:7s} {r.expiry} {r.entry:7.2f} {r.exit:7.2f} {r.pnl:+9,.0f} {r.equity:10,.0f}  {r.why}")
 
     t = df
     print(f"\n{start} to {min(end, max(chains))}: {sessions} trading days, {len(t)} trades")
@@ -459,7 +515,7 @@ def report(start, end, lots, capital, every_day=False):
     print(f"Average trade   Rs {t.pnl.mean():+,.0f}   best {best.iloc[0]:+,.0f}   worst {best.iloc[-1]:+,.0f}")
     print(f"Lowest account  Rs {eq.min():,.0f}   biggest fall from a peak Rs {(np.maximum.accumulate(eq) - eq).max():,.0f}")
     print(f"Without the 3 best trades the total is Rs {best.iloc[3:].sum():+,.0f}")
-    six_month_table(daily, bars, chains, dte, lots, capital, every_day)
+    six_month_table(daily, bars, chains, dte, lots, capital, every_day, target, stop)
 
 
 def account_risk(df, lots, start=15000.0, years=1.0, n=4000, seed=1):
@@ -560,13 +616,18 @@ if __name__ == "__main__":
     ap.add_argument("--days", type=int, help="run this many calendar days from --from")
     ap.add_argument("--every-day", action="store_true", help="force one trade every trading day")
     ap.add_argument("--lots", type=int, default=1, choices=range(1, 21), metavar="N")
+    ap.add_argument("--target", type=float, metavar="PCT", help="take profit, %% of the account (needs --stop)")
+    ap.add_argument("--stop", type=float, metavar="PCT", help="stop-loss, %% of the account (needs --target)")
     a = ap.parse_args()
+    if (a.target is None) != (a.stop is None) or min(a.target or 1, a.stop or 1) <= 0:
+        ap.error("--target and --stop go together and must be above 0")
     if a.signal and len(a.signal) not in (3, 4):
         ap.error("--signal needs HIGH LOW LAST, plus PREVCLOSE if you want a trade every day")
     if a.signal:
         print(signal(*a.signal[:3], a.capital, *a.signal[3:]))
     elif a.start:
         end = a.end or (a.start + timedelta(days=a.days) if a.days else date.today())
-        report(a.start.isoformat(), end.isoformat(), a.lots, a.capital, a.every_day)
+        report(a.start.isoformat(), end.isoformat(), a.lots, a.capital, a.every_day,
+               a.target and a.target / 100, a.stop and a.stop / 100)
     else:
         main()

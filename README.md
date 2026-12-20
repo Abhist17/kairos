@@ -81,14 +81,16 @@ Rule: if NIFTY ends in the top 20% of its day range buy a call, bottom 20% a put
 otherwise no trade. Second-nearest weekly expiry, premium <= Rs 100. Sell at the
 next open, always.
 
-2 lots, all charges, 1 pt slippage per side, Jan 2022 - Dec 2026: 591 trades,
-50% winners, Rs +658/trade (t = 2.45), every year positive, 63% of months positive,
-worst night Rs -9,229, worst month Rs -17,538. Without the 5 best trades: Rs +234/trade.
+2 lots, all charges, 1 pt slippage per side, Jan 2022 - Dec 2026: 593 trades,
+50% winners, Rs +660/trade (t = 2.47), every year positive, 63% of months positive,
+worst night Rs -9,229, worst month Rs -14,979. Without the 5 best trades: Rs +239/trade.
 
 ### One trade every day, result after 180 days
 
 ```bash
+python -m backtest.daily_pdf                                       # every trade, two 180-day windows, as a PDF
 python -m backtest.strategy_lab --from 2026-01-01 --days 180 --every-day
+python -m backtest.strategy_lab --from 2026-01-01 --days 180 --every-day --target 8 --stop 3
 python -m backtest.strategy_lab --signal HIGH LOW LAST PREVCLOSE   # always gives a trade
 ```
 
@@ -96,19 +98,24 @@ Days without a strong close follow the day's direction instead. Rs 15,000, 1 lot
 restarted every January and July since 2022 (10 starts, the last still running):
 every day ends up 7 times and loses almost everything 3 times; strong closes only
 ends up 9 times and loses almost everything once. The extra weak-day trades average
-Rs +45 (t = 0.7): no proven edge. With 2 lots, 4 of 10 starts are wiped out.
+Rs +8 (t = 0.1): no edge. With 2 lots, 4 of 10 starts are wiped out.
+
+Full trade list: [docs/kairos-180-day-backtest.pdf](docs/kairos-180-day-backtest.pdf).
+Rs 15,000 became Rs 71,968 from 1 Jan 2026, but Rs 5,230 from 21 Jun 2026.
+Taking profit at +8% of the account with a 3% stop gives Rs 38,147 and Rs 5,251, and ends
+up in only 4 of 10 starts. The 3% stop cannot hold when the option gaps overnight.
 
 Know before trading it:
 
-- 2026 (1 lot) is Rs +51,385, but one trade (2 Feb, Rs +51,655) is all of it. The six
+- 2026 (1 lot) is Rs +51,004, but one trade (2 Feb, Rs +51,655) is all of it. The six
   months from 20 Jun to 18 Dec 2026 LOST money.
 - It is not daily income: about half of days have no trade and half of trades lose.
 - Position size decides survival. Rs 15,000 with 2 lots: 70% chance of being unable
-  to afford the next trade within a year; with 1 lot, 20%.
+  to afford the next trade within a year; with 1 lot, 19%.
 - The contract (next weekly, not nearest) was picked after seeing results, and 22
   strategies were tried, so expect live results to be weaker than the backtest.
 - Before Jul 2024 the entry is NSE's official close (a 30-minute average); after that
-  it is the real last trade. Deciding at 15:15 instead gives Rs +682/trade (2024+).
+  it is the real last trade. Deciding at 15:15 instead gives Rs +717/trade (2024+).
 
 ## How the backtest models a trade
 

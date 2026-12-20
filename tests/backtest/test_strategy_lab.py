@@ -66,3 +66,32 @@ def test_small_account_buys_a_cheaper_strike_or_stops():
     assert rich.entry[0] == 80 and poor.entry[0] == 30
     assert poor.equity[0] == pytest.approx(3000 + poor.pnl[0])
     assert lab.run_overnight(daily, bars, chains, dte, qty=65, capital=500).empty
+
+
+def test_target_and_stop_are_net_of_costs():
+    up, down = lab.exit_levels(80, 15000, 65, 0.08, 0.03)
+    assert lab.net_pnl(80.5, up - 0.5, 65) == pytest.approx(1200, abs=5)
+    assert lab.net_pnl(80.5, down - 0.5, 65) == pytest.approx(-450, abs=5)
+
+
+def test_exit_fill_order_and_gaps():
+    f = lab.exit_fill
+    assert f((95, 99, 60, 70), 90, 75) == (95, "gap up")
+    assert f((60, 99, 50, 70), 90, 75) == (60, "gap down")  # the stop cannot hold on a gap
+    assert f((80, 91, 78, 85), 90, 75) == (90, "target")
+    assert f((80, 85, 70, 84), 90, 75) == (75, "stop")
+    assert f((80, 85, 78, 84), 90, 75) == (84, "close")
+    assert f((80, 95, 70, 84), 90, 75) == (75, "stop")  # order unknown: count the loss
+    assert f((80, 95, 70, 84), 90, 75, [(79, 92), (70, 80)]) == (90, "target")
+    assert f((80, 95, 70, 84), 90, 75, [(74, 92)]) == (75, "stop")
+
+
+def test_run_overnight_with_target():
+    r = lab.run_overnight(*_world(next_open=82), qty=65, capital=15000, target=0.08, stop=0.03)
+    assert r.why[0] == "target" and r.pnl[0] == pytest.approx(1200, abs=5)
+    assert r.sold[0] == "2023-01-03" and r.equity[0] == pytest.approx(15000 + r.pnl[0])
+
+
+def test_six_month_table_passes_target_and_stop(capsys):
+    lab.six_month_table(*_world(next_open=82), 1, 15000, True, 0.08, 0.03)
+    assert "+1,197" in capsys.readouterr().out

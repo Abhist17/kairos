@@ -66,12 +66,23 @@ def fetch(day: date):
     raise RuntimeError(f"{day}: {err}")
 
 
+def fetch_spot(day: date):
+    """NIFTY (open, high, low, close) from NSE's index file; None if not published."""
+    r = requests.get(f"{BASE}/indices/ind_close_all_{day:%d%m%Y}.csv", headers=HEADERS, timeout=30)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    df = pd.read_csv(io.StringIO(r.text)).set_index("Index Name")
+    cols = ["Open Index Value", "High Index Value", "Low Index Value", "Closing Index Value"]
+    return tuple(float(x) for x in df.loc["Nifty 50", cols])
+
+
 def update(start: date, end: date, db: str = DB) -> None:
     con = sqlite3.connect(db)
     con.execute(f"CREATE TABLE IF NOT EXISTS opt ({', '.join(COLS)}, PRIMARY KEY (day, expiry, strike, opt))")
     have = {r[0] for r in con.execute("SELECT DISTINCT day FROM opt")}
     days = [start + timedelta(n) for n in range((end - start).days + 1)]
-    days = [d for d in days if d.weekday() < 5 and d.isoformat() not in have]
+    days = [d for d in days if d.isoformat() not in have]  # weekends too: NSE holds special sessions
     failed, saved = [], 0
 
     def safe(d):
