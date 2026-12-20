@@ -117,6 +117,21 @@ Know before trading it:
 - Before Jul 2024 the entry is NSE's official close (a 30-minute average); after that
   it is the real last trade. Deciding at 15:15 instead gives Rs +717/trade (2024+).
 
+## Paper trading (real quotes, pretend Rs 15,000)
+
+`paper.py` buys 1 lot at 15:20 and sells at 09:16 the next trading day, using live NSE
+bid/ask and all charges. It cannot place a real order. Schedule it with `crontab -e`
+(computer on and awake at both times, clock in IST):
+
+```
+16-30 9 * * *  cd /path/to/kairos && flock -n data/storage/paper.lock .venv/bin/python paper.py >> data/storage/paper.log 2>&1
+20-29 15 * * * cd /path/to/kairos && flock -n data/storage/paper.lock .venv/bin/python paper.py >> data/storage/paper.log 2>&1
+```
+
+Each run does only what is still due, so the extra minutes are retries.
+`python paper.py --status` shows the balance and every trade. Alerts go to the desktop,
+and to Telegram if `.env` has `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+
 ## How the backtest models a trade
 
 `backtest/real_backtest.py` + `backtest/execution.py`:

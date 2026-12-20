@@ -25,8 +25,6 @@ INDEX_ID_MAP = {
     "FINNIFTY": "NIFTY FIN SERVICE",
 }
 
-INDEX_SYMBOL_MAP = INDEX_ID_MAP.copy()
-
 
 class NSELiveCollector(BaseCollector):
     def __init__(self):
@@ -44,7 +42,7 @@ class NSELiveCollector(BaseCollector):
                 ),
                 "Accept": "*/*",
                 "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
-                "Accept-Encoding": "gzip, deflate, br, zstd",
+                "Accept-Encoding": "gzip, deflate",  # requests cannot decode br/zstd by itself
                 "Cache-Control": "no-cache",
                 "Pragma": "no-cache",
                 "Connection": "keep-alive",
@@ -229,33 +227,52 @@ class NSELiveCollector(BaseCollector):
         ]
 
     def get_ltp(self, symbol="NIFTY"):
-        index_name = INDEX_SYMBOL_MAP.get(symbol.upper(), "NIFTY 50")
-        encoded = index_name.replace(" ", "%20")
-        url = f"{NSE_BASE}/api/equity-stockIndices?index={encoded}"
+        day = self.get_day_range(symbol)
+        return day[2] if day else 0.0
 
-        data = self._get(url)
-        if not data or "data" not in data:
-            return 0.0
+    def get_expiries(self, symbol="NIFTY"):
+        data = self._get(f"{NSE_BASE}/api/option-chain-contract-info?symbol={symbol.upper()}")
+        if not data or not data.get("expiryDates"):
+            return []
+        return sorted(datetime.strptime(d, "%d-%b-%Y").date() for d in data["expiryDates"])
 
-        for item in data["data"]:
-            if item.get("index") == index_name or item.get("symbol") == index_name:
-                return float(item.get("lastPrice", item.get("last", 0)))
+    def _chain_json(self, symbol, expiry):
+        return self._get(f"{NSE_BASE}/api/option-chain-v3?type=Indices&symbol={symbol.upper()}&expiry={expiry:%d-%b-%Y}")
 
-        if data["data"]:
-            return float(data["data"][0].get("lastPrice", 0))
+    def get_option_quotes(self, expiry, symbol="NIFTY"):
+        """-> (time of the data, {(strike, "CE"/"PE"): (bid, ask, contracts traded today)})"""
+        data = self._chain_json(symbol, expiry)
+        if not data or not data.get("records", {}).get("data"):
+            return None, {}
+        quotes = {}
+        for rec in data["records"]["data"]:
+            for opt in ("CE", "PE"):
+                q = rec.get(opt) or {}
+                if q.get("strikePrice"):
+                    quotes[float(q["strikePrice"]), opt] = (
+                        float(q.get("buyPrice1") or 0), float(q.get("sellPrice1") or 0), int(q.get("totalTradedVolume") or 0))
+        return datetime.strptime(data["records"]["timestamp"], "%d-%b-%Y %H:%M:%S"), quotes
 
-        return 0.0
+    def get_day_range(self, symbol="NIFTY"):
+        """-> (high, low, last, previous close) of the index today, or None"""
+        data = self._get(f"{NSE_BASE}/api/allIndices")
+        for row in (data or {}).get("data", []):
+            if row.get("index") == INDEX_ID_MAP.get(symbol.upper()):
+                return tuple(float(row[k]) for k in ("high", "low", "last", "previousClose"))
+        return None
 
     def get_option_chain(self, symbol="NIFTY"):
-        url = f"{NSE_BASE}/api/option-chain-indices?symbol={symbol.upper()}"
-        data = self._get(url)
+        expiries = self.get_expiries(symbol)
+        data = self._chain_json(symbol, expiries[0]) if expiries else None
 
         if not data or "records" not in data or "data" not in data["records"]:
             return {}
 
         chain = {}
         for rec in data["records"]["data"]:
-            strike = float(rec["strikePrice"])
+            strike = float((rec.get("CE") or {}).get("strikePrice") or (rec.get("PE") or {}).get("strikePrice") or 0)
+            if not strike:
+                continue
             entry = {
                 "ce_oi": 0,
                 "pe_oi": 0,

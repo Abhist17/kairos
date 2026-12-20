@@ -37,3 +37,4 @@ Thumbs.db
 data/storage/*.db
 data/storage/*.sqlite
 data/storage/*.sqlite3
+data/storage/*.lock
